@@ -259,12 +259,13 @@ function FindDevTools([string]$path) {
     return $null
 }
 function RememberWindows($main) {
-    # Before the first window change in a tick: what was in front, and whether the user was working in TH.GL.
+    # Before the first window change in a tick: what was in front, and whether the user was working in the dashboard.
+    # Other TH.GL windows (the in-game overlay, the desktop map) are usually in front and do not count.
     if ($script:attachContext) { return }
     $foreground = [ThglForeground]::GetForegroundWindow()
-    $owner = [ThglForeground]::WindowProcessId($foreground)
-    $script:attachContext = @{Foreground=$foreground; MainHandle=[IntPtr][long]$main.Current.NativeWindowHandle
-        ThglActive=($owner -ne 0 -and $appProcessIds.ContainsKey($owner))}
+    $mainHandle = [IntPtr][long]$main.Current.NativeWindowHandle
+    $script:attachContext = @{Foreground=$foreground; MainHandle=$mainHandle
+        ThglActive=($foreground -ne [IntPtr]::Zero -and $foreground -eq $mainHandle)}
 }
 function RestoreAfterAttach {
     # Hide the dashboard unless the user was working in TH.GL, and return focus to the previous window,

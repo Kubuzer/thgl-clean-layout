@@ -887,16 +887,23 @@ $game = NewGame
 [void][ThglForeground]::Destroyed.Add(9000)
 Tick
 Assert ([ThglForeground]::Foreground -ne $game) 'Destroyed window was targeted'
-# The user was working in TH.GL: it stays visible and in front.
-foreach ($active in @('main', 'devtools')) {
+# The user was working in the dashboard: it stays visible and in front.
+ResetFixture
+$ready['dashboard'] = $true
+[ThglForeground]::Foreground = [IntPtr]$main.Snapshot.NativeWindowHandle
+$before = [ThglForeground]::Foreground
+Tick
+Assert (-not (MainHidden) -and [ThglForeground]::Minimizes -eq 0) 'Active dashboard was hidden'
+Assert ([ThglForeground]::Foreground -eq $before) 'Active dashboard lost focus'
+# Another TH.GL window in front (the in-game overlay, the desktop map) is not "working in the dashboard": hide it.
+foreach ($caption in @('THGL Overlay', 'Overworld - Wuthering Waves Interactive Map - The Hidden Gaming Lair')) {
     ResetFixture
     $ready['dashboard'] = $true
-    if ($active -eq 'main') { [ThglForeground]::Foreground = [IntPtr]$main.Snapshot.NativeWindowHandle }
-    else { $tool = NewWindow 'other-tool' 222 'DevTools - app.th.gl/dashboard/settings'; [ThglForeground]::Foreground = [IntPtr]$tool.Snapshot.NativeWindowHandle; $script:appProcessIds = GetAppProcessIds $app }
-    $before = [ThglForeground]::Foreground
+    $view = NewWindow 'other-view' 222 $caption
+    [ThglForeground]::Foreground = [IntPtr]$view.Snapshot.NativeWindowHandle
+    $script:appProcessIds = GetAppProcessIds $app
     Tick
-    Assert (-not (MainHidden) -and [ThglForeground]::Minimizes -eq 0) "Active TH.GL was hidden ($active)"
-    if ($active -eq 'main') { Assert ([ThglForeground]::Foreground -eq $before) 'Active dashboard lost focus' }
+    Assert ((MainHidden) -and [ThglForeground]::Foreground -eq [IntPtr]$view.Snapshot.NativeWindowHandle) "Dashboard left visible with '$caption' in front"
 }
 # A failed minimize or focus change is logged, not hidden.
 ResetFixture
