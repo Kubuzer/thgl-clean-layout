@@ -15,6 +15,9 @@ using System.Text;
 public static class ThglForeground {
     [DllImport("user32.dll")] public static extern bool SetForegroundWindow(IntPtr h);
     [DllImport("user32.dll")] public static extern IntPtr GetForegroundWindow();
+    [DllImport("user32.dll")] public static extern bool IsWindow(IntPtr h);
+    [DllImport("user32.dll")] static extern uint GetWindowThreadProcessId(IntPtr h, out uint processId);
+    public static int WindowProcessId(IntPtr h) { uint id; return GetWindowThreadProcessId(h, out id) != 0 ? (int)id : 0; }
 }
 // Cheap native probes: no WMI service and no UI Automation in the steady-state loop.
 public static class ThglNative {
@@ -125,6 +128,7 @@ $appProcessIds = @{}
 $appIdentity = $null
 $overlayState = $null
 $desktopUrls = @{}
+$attachContext = $null
 $logStream = $null
 $uiLoaded = $false
 # After everything is confirmed, only a native window/exit check runs until something changes.
@@ -245,7 +249,37 @@ function FindDevTools([string]$path) {
     }
     return $null
 }
+function RememberWindows($main) {
+    # Before the first window change in a tick: what was in front, and was the dashboard minimized.
+    if ($script:attachContext) { return }
+    $minimized = $false
+    try {
+        $minimized = $main.GetCurrentPattern([System.Windows.Automation.WindowPattern]::Pattern).Current.WindowVisualState -eq
+            [System.Windows.Automation.WindowVisualState]::Minimized
+    } catch { }
+    $script:attachContext = @{Foreground=[ThglForeground]::GetForegroundWindow(); Main=$main; MainMinimized=$minimized}
+}
+function RestoreAfterAttach {
+    # Put TH.GL back where it was and return focus, but never take it from an app the user switched to.
+    $context = $script:attachContext
+    $script:attachContext = $null
+    if (-not $context) { return }
+    try {
+        if ($context.MainMinimized) {
+            $context.Main.GetCurrentPattern([System.Windows.Automation.WindowPattern]::Pattern).SetWindowVisualState(
+                [System.Windows.Automation.WindowVisualState]::Minimized)
+        }
+        $previous = $context.Foreground
+        $now = [ThglForeground]::GetForegroundWindow()
+        $nowOwner = [ThglForeground]::WindowProcessId($now)
+        if ($previous -ne [IntPtr]::Zero -and $now -ne $previous -and [ThglForeground]::IsWindow($previous) -and
+            ($nowOwner -eq 0 -or $appProcessIds.ContainsKey($nowOwner))) {
+            [void][ThglForeground]::SetForegroundWindow($previous)
+        }
+    } catch { Log "Could not restore windows after attach: $($_.Exception.Message)" }
+}
 function ShowDeveloperTools($main) {
+    RememberWindows $main
     $main.GetCurrentPattern([System.Windows.Automation.WindowPattern]::Pattern).SetWindowVisualState(
         [System.Windows.Automation.WindowVisualState]::Normal)
     $developer = FindControl $main 'Developer Tools' ([System.Windows.Automation.ControlType]::Button)
@@ -324,6 +358,7 @@ function WaitConsoleText($dev, [string]$token, [string]$missToken = $null) {
     throw 'Console confirmation not received; DevTools left open'
 }
 function OpenAndRefresh([string]$buttonName, [string]$path, $main, $state) {
+    RememberWindows $main
     # A previous attempt may have opened DevTools before its Console was ready.
     $dev = FindDevTools $path
     if (-not $dev) {
@@ -509,6 +544,9 @@ function EnsureDesktop($windows, $app, $main) {
     return [bool](-not $pending -and $state -and $state.Ready -and $state.CssConfirmed -and $state.ViewHandle -eq $desktops[0].Handle)
 }
 function Tick {
+    try { TickCore } finally { RestoreAfterAttach }
+}
+function TickCore {
     if ($steady -and (Get-Date) -lt $steady.Until) {
         $alive = $false
         try { $alive = -not $steady.App.HasExited } catch { }

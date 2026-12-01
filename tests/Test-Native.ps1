@@ -59,6 +59,9 @@ if ($visible.Count) {
     Assert ($first -like ('*' + [string]$owner.MainWindowHandle.ToInt64() + ':' + $owner.Id + ':*')) 'Fingerprint missed a visible main window'
     Assert ($first -ceq (WindowFingerprint @($owner.Id))) 'Fingerprint is not stable for unchanged windows'
     Assert ([ThglNative]::HasVisibleWindowTitled($owner.MainWindowTitle)) 'Visible title was not found'
+    Assert ([ThglForeground]::IsWindow($owner.MainWindowHandle) -and -not [ThglForeground]::IsWindow([IntPtr]::Zero)) 'IsWindow is wrong'
+    Assert ([ThglForeground]::WindowProcessId($owner.MainWindowHandle) -eq $owner.Id) 'Window owner process is wrong'
+    Assert ([ThglForeground]::WindowProcessId([IntPtr]::Zero) -eq 0) 'Missing window reported an owner'
 } else { Write-Warning 'No visible windows in this session; window probes partly skipped.' }
 Assert (-not [ThglNative]::HasVisibleWindowTitled('THGL-' + [Guid]::NewGuid())) 'Random title matched'
 
