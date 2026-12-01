@@ -7,15 +7,113 @@ $ErrorActionPreference = 'Stop'
 if ([Environment]::OSVersion.Platform -ne [PlatformID]::Win32NT -or $PSVersionTable.PSEdition -eq 'Core') {
     throw 'The watchdog requires Windows PowerShell 5.1 and an interactive Windows desktop.'
 }
-Add-Type -AssemblyName UIAutomationClient
-Add-Type -AssemblyName UIAutomationTypes
-Add-Type -AssemblyName System.Windows.Forms
 Add-Type -TypeDefinition @'
 using System;
+using System.Collections.Generic;
 using System.Runtime.InteropServices;
+using System.Text;
 public static class ThglForeground {
     [DllImport("user32.dll")] public static extern bool SetForegroundWindow(IntPtr h);
     [DllImport("user32.dll")] public static extern IntPtr GetForegroundWindow();
+}
+// Cheap native probes: no WMI service and no UI Automation in the steady-state loop.
+public static class ThglNative {
+    [StructLayout(LayoutKind.Sequential, CharSet = CharSet.Unicode)]
+    struct ProcessEntry {
+        public uint Size, Usage, ProcessId; public IntPtr DefaultHeapId; public uint ModuleId, Threads, ParentProcessId;
+        public int PriorityBase; public uint Flags;
+        [MarshalAs(UnmanagedType.ByValTStr, SizeConst = 260)] public string ExeFile;
+    }
+    [DllImport("kernel32.dll", SetLastError = true)] static extern IntPtr CreateToolhelp32Snapshot(uint flags, uint processId);
+    [DllImport("kernel32.dll", CharSet = CharSet.Unicode)] static extern bool Process32FirstW(IntPtr snapshot, ref ProcessEntry entry);
+    [DllImport("kernel32.dll", CharSet = CharSet.Unicode)] static extern bool Process32NextW(IntPtr snapshot, ref ProcessEntry entry);
+    [DllImport("kernel32.dll")] static extern bool CloseHandle(IntPtr handle);
+    [DllImport("kernel32.dll")] static extern bool ProcessIdToSessionId(uint processId, out uint sessionId);
+    delegate bool EnumWindowsProc(IntPtr window, IntPtr parameter);
+    [DllImport("user32.dll")] static extern bool EnumWindows(EnumWindowsProc callback, IntPtr parameter);
+    [DllImport("user32.dll")] static extern bool IsWindowVisible(IntPtr window);
+    [DllImport("user32.dll")] static extern uint GetWindowThreadProcessId(IntPtr window, out uint processId);
+    // Cross-process GetWindowText reads the stored caption; it never sends WM_GETTEXT, so a hung window cannot block it.
+    [DllImport("user32.dll", CharSet = CharSet.Unicode)] static extern int GetWindowTextW(IntPtr window, StringBuilder text, int maximum);
+
+    // Flat [processId, parentProcessId, ...] pairs for processes in one session.
+    public static int[] ProcessTable(int sessionId) {
+        IntPtr snapshot = CreateToolhelp32Snapshot(2, 0);
+        if (snapshot == new IntPtr(-1)) { throw new InvalidOperationException("Process snapshot failed: " + Marshal.GetLastWin32Error()); }
+        var result = new List<int>();
+        try {
+            var entry = new ProcessEntry(); entry.Size = (uint)Marshal.SizeOf(typeof(ProcessEntry));
+            if (Process32FirstW(snapshot, ref entry)) {
+                do {
+                    uint session;
+                    if (ProcessIdToSessionId(entry.ProcessId, out session) && session == (uint)sessionId) {
+                        result.Add((int)entry.ProcessId); result.Add((int)entry.ParentProcessId);
+                    }
+                } while (Process32NextW(snapshot, ref entry));
+            }
+        } finally { CloseHandle(snapshot); }
+        return result.ToArray();
+    }
+    static string Caption(IntPtr window, StringBuilder buffer) {
+        buffer.Length = 0; GetWindowTextW(window, buffer, buffer.Capacity); return buffer.ToString();
+    }
+    // TH.GL view captions also count when a process started after the last snapshot owns them.
+    static bool IsThglCaption(string caption) {
+        return caption == "The Hidden Gaming Lair" || caption == "THGL Overlay" ||
+            caption.IndexOf(" Interactive Map - The Hidden Gaming Lair", StringComparison.Ordinal) >= 0 ||
+            caption.StartsWith("DevTools - app.th.gl/", StringComparison.Ordinal);
+    }
+    // Sorted "handle:owner:caption" lines for visible top-level windows owned by the given processes.
+    public static string WindowFingerprint(int[] processIds) {
+        var owners = new HashSet<uint>(); foreach (int id in processIds) { owners.Add((uint)id); }
+        var lines = new List<string>(); var buffer = new StringBuilder(512);
+        EnumWindows(delegate(IntPtr window, IntPtr parameter) {
+            uint owner;
+            if (IsWindowVisible(window) && GetWindowThreadProcessId(window, out owner) != 0) {
+                string caption = Caption(window, buffer);
+                if (owners.Contains(owner) || IsThglCaption(caption)) {
+                    lines.Add(window.ToInt64() + ":" + owner + ":" + caption);
+                }
+            }
+            return true;
+        }, IntPtr.Zero);
+        lines.Sort(StringComparer.Ordinal);
+        return string.Join("\n", lines.ToArray());
+    }
+    public static bool HasVisibleWindowTitled(string title) {
+        bool found = false; var buffer = new StringBuilder(512);
+        EnumWindows(delegate(IntPtr window, IntPtr parameter) {
+            if (IsWindowVisible(window) && string.Equals(Caption(window, buffer), title, StringComparison.Ordinal)) { found = true; return false; }
+            return true;
+        }, IntPtr.Zero);
+        return found;
+    }
+    // Waits run natively so the PowerShell loop wakes only when there is something to do.
+    // Each waits at least one poll interval, so a caller can never spin.
+    public static bool WaitForVisibleWindow(string title, int pollMilliseconds, int timeoutMilliseconds) {
+        var clock = System.Diagnostics.Stopwatch.StartNew();
+        do {
+            System.Threading.Thread.Sleep(pollMilliseconds);
+            if (HasVisibleWindowTitled(title)) { return true; }
+        } while (clock.ElapsedMilliseconds < timeoutMilliseconds);
+        return false;
+    }
+    public static void WaitWhileUnchanged(System.Diagnostics.Process app, int[] processIds, string fingerprint,
+        int pollMilliseconds, int timeoutMilliseconds) {
+        var clock = System.Diagnostics.Stopwatch.StartNew();
+        do {
+            System.Threading.Thread.Sleep(pollMilliseconds);
+            try { if (app.HasExited) { return; } } catch { return; }
+            if (!string.Equals(WindowFingerprint(processIds), fingerprint, StringComparison.Ordinal)) { return; }
+        } while (clock.ElapsedMilliseconds < timeoutMilliseconds);
+    }
+    [DllImport("psapi.dll", EntryPoint = "EmptyWorkingSet")] static extern bool EmptyWorkingSet(IntPtr process);
+    [DllImport("kernel32.dll")] static extern IntPtr GetCurrentProcess();
+    // Before a long wait: return memory that the loop will not touch again.
+    public static void TrimMemory() {
+        GC.Collect(); GC.WaitForPendingFinalizers(); GC.Collect();
+        EmptyWorkingSet(GetCurrentProcess());
+    }
 }
 '@
 
@@ -27,6 +125,10 @@ $appProcessIds = @{}
 $appIdentity = $null
 $overlayState = $null
 $logStream = $null
+$uiLoaded = $false
+# After everything is confirmed, only a native window/exit check runs until something changes.
+$steady = $null
+$steadyRecheckSeconds = 30
 
 function Log([string]$message) {
     # Logging failure must not terminate the watchdog. Keep one bounded archive.
@@ -82,21 +184,41 @@ function LogRetry([string]$reason) {
         $lastErrors[$reason] = Get-Date
     }
 }
+function LoadUiAssemblies {
+    # Loaded only once TH.GL appears, so the idle watchdog stays small.
+    if ($script:uiLoaded) { return }
+    Add-Type -AssemblyName UIAutomationClient
+    Add-Type -AssemblyName UIAutomationTypes
+    Add-Type -AssemblyName System.Windows.Forms
+    $script:uiLoaded = $true
+}
+function AppWindowPresent { return [ThglNative]::HasVisibleWindowTitled('The Hidden Gaming Lair') }
+function WindowFingerprint([int[]]$ProcessIds) { return [ThglNative]::WindowFingerprint($ProcessIds) }
+function GetProcessTable([int]$SessionId) {
+    $flat = [ThglNative]::ProcessTable($SessionId)
+    for ($index = 0; $index -lt $flat.Length; $index += 2) {
+        [pscustomobject]@{ProcessId=$flat[$index]; ParentProcessId=$flat[$index + 1]}
+    }
+}
 function GetAppProcessIds($app) {
     $ids = @{}
     $ids[[int]$app.Id] = $true
     # WebView2 windows can belong to child processes rather than THGLApp itself.
-    $processes = @(Get-CimInstance Win32_Process -Filter ("SessionId = " + [int]$app.SessionId) -ErrorAction Stop)
-    do {
-        $added = $false
-        foreach ($process in $processes) {
-            $childId = [int]$process.ProcessId
-            if ($ids.ContainsKey([int]$process.ParentProcessId) -and -not $ids.ContainsKey($childId)) {
-                $ids[$childId] = $true
-                $added = $true
-            }
+    $children = @{}
+    foreach ($process in @(GetProcessTable ([int]$app.SessionId))) {
+        $parentId = [int]$process.ParentProcessId
+        if (-not $children.ContainsKey($parentId)) { $children[$parentId] = [Collections.Generic.List[int]]::new() }
+        $children[$parentId].Add([int]$process.ProcessId)
+    }
+    $queue = [Collections.Generic.Queue[int]]::new()
+    $queue.Enqueue([int]$app.Id)
+    while ($queue.Count) {
+        $parentId = $queue.Dequeue()
+        if (-not $children.ContainsKey($parentId)) { continue }
+        foreach ($childId in $children[$parentId]) {
+            if (-not $ids.ContainsKey($childId)) { $ids[$childId] = $true; $queue.Enqueue($childId) }
         }
-    } while ($added)
+    }
     return $ids
 }
 function Windows {
@@ -266,7 +388,31 @@ function EnsureView([string]$buttonName, [string]$path, $main, [long]$viewHandle
         LogRetry "$($path): $($_.Exception.Message)"
     }
 }
+function DashboardDone {
+    $state = $refreshStates['dashboard']
+    return [bool]($state -and $state.Ready -and $state.CssConfirmed)
+}
+function OverlayDone([long]$handle) {
+    if (-not $overlayState -or -not $overlayState.Button) { return $false }
+    $state = $refreshStates[$overlayState.Button.Path]
+    return [bool]($state -and $state.Ready -and $state.CssConfirmed -and $state.ViewHandle -eq $handle)
+}
+function MarkSteady($app) {
+    # Nothing is pending: until a TH.GL window changes or the app exits, skip discovery.
+    $ids = [int[]]@($appProcessIds.Keys)
+    $script:steady = @{App=$app; ProcessIds=$ids; Fingerprint=(WindowFingerprint $ids)
+        Until=(Get-Date).AddSeconds($steadyRecheckSeconds)}
+}
 function Tick {
+    if ($steady -and (Get-Date) -lt $steady.Until) {
+        $alive = $false
+        try { $alive = -not $steady.App.HasExited } catch { }
+        if ($alive -and (WindowFingerprint $steady.ProcessIds) -ceq $steady.Fingerprint) { return }
+    }
+    $script:steady = $null
+    # Idle: enumerate processes only once a TH.GL dashboard window exists.
+    if (-not $appIdentity -and -not (AppWindowPresent)) { return }
+    LoadUiAssemblies
     $sessionId = [Diagnostics.Process]::GetCurrentProcess().SessionId
     $app = Get-Process THGLApp -ErrorAction SilentlyContinue |
         Where-Object { $_.SessionId -eq $sessionId -and $_.MainWindowHandle -ne [IntPtr]::Zero } |
@@ -290,9 +436,14 @@ function Tick {
     $overlays = @($windows | Where-Object { $_.Current.Name -eq 'THGL Overlay' -or
         $_.Current.Name -like '* Interactive Map - The Hidden Gaming Lair*' })
     $main = @($windows | Where-Object { $_.Current.ProcessId -eq $app.Id -and $_.Current.Name -eq 'The Hidden Gaming Lair' })
+    # A dashboard hidden in the tray only needs a window-change check.
+    if ($main.Count -eq 0) { MarkSteady $app; return }
     if ($main.Count -ne 1) { return }
     EnsureView 'dashboard' 'dashboard' $main[0] $main[0].Current.NativeWindowHandle
-    if ($overlays.Count -eq 0) { return }
+    if ($overlays.Count -eq 0) {
+        if (DashboardDone) { MarkSteady $app }
+        return
+    }
     if ($overlays.Count -ne 1) { LogRetry 'Multiple overlay windows; game ownership is ambiguous'; return }
     $handle = $overlays[0].Current.NativeWindowHandle
     if (-not $overlayState -or $overlayState.Handle -ne $handle) {
@@ -303,6 +454,7 @@ function Tick {
         $state = if ($overlayState.Button) { $refreshStates[$overlayState.Button.Path] } else { $null }
         if ($state -and $state.ViewHandle -eq $handle -and $state.Ready) {
             EnsureView $overlayState.Button.Name $overlayState.Button.Path $main[0] $handle
+            if ((DashboardDone) -and (OverlayDone $handle)) { MarkSteady $app }
             return
         }
         if ($state -and (Get-Date) -lt $state.NextAttempt) { return }
@@ -320,13 +472,29 @@ function Tick {
         $overlayState.Button = $buttons[0]
     }
     EnsureView $buttons[0].Name $buttons[0].Path $main[0] $handle
+    if ((DashboardDone) -and (OverlayDone $handle)) { MarkSteady $app }
+}
+function WaitForNextTick {
+    # Steady and idle waits poll natively once per second; active work keeps the 2-second loop.
+    if ($steady -and $steady.App -is [Diagnostics.Process]) {
+        [ThglNative]::TrimMemory()
+        $remaining = [int][Math]::Max(0, [Math]::Min(3600000, ($steady.Until - (Get-Date)).TotalMilliseconds))
+        [ThglNative]::WaitWhileUnchanged($steady.App, $steady.ProcessIds, $steady.Fingerprint, 1000, $remaining)
+    } elseif (-not $appIdentity) {
+        [ThglNative]::TrimMemory()
+        [void][ThglNative]::WaitForVisibleWindow('The Hidden Gaming Lair', 1000, 60000)
+    } else {
+        Start-Sleep -Seconds 2
+    }
 }
 
 try {
     Log "Watchdog started (Once=$Once)"
     do {
         try { Tick } catch { LogRetry $_.Exception.Message }
-        if (-not $Once) { Start-Sleep -Seconds 2 }
+        if (-not $Once) {
+            try { WaitForNextTick } catch { LogRetry "Wait failed: $($_.Exception.Message)"; Start-Sleep -Seconds 2 }
+        }
     } while (-not $Once)
 } finally {
     if ($logStream) { $logStream.Dispose() }

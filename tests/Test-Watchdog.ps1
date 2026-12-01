@@ -34,6 +34,12 @@ namespace THGLTest.Forms {
     public static void SendWait(string value) { Calls++; if (OnSend != null) OnSend(); }
   }
 }
+public static class ThglNative {
+  public static string LastWait; public static int Trims;
+  public static void TrimMemory() { Trims++; }
+  public static bool WaitForVisibleWindow(string title, int poll, int timeout) { LastWait = "window|" + title + "|" + poll + "|" + timeout; return false; }
+  public static void WaitWhileUnchanged(System.Diagnostics.Process app, int[] ids, string fingerprint, int poll, int timeout) { LastWait = "steady|" + poll + "|" + timeout; }
+}
 public static class ThglForeground {
   public static bool KeepFocus = true;
   public static IntPtr Foreground;
@@ -50,7 +56,7 @@ if ($parseErrors.Count) { throw ($parseErrors | Out-String) }
 $definitions = $ast.FindAll({param($node)
     $node -is [System.Management.Automation.Language.FunctionDefinitionAst]
 }, $true)
-foreach ($name in @('LogRetry', 'GetAppProcessIds', 'Windows', 'FindDevTools', 'ShowDeveloperTools', 'GetOverlayButtons', 'SendConsoleCommand', 'WaitConsoleText', 'OpenAndRefresh', 'EnsureView', 'Tick')) {
+foreach ($name in @('LogRetry', 'GetAppProcessIds', 'Windows', 'FindDevTools', 'ShowDeveloperTools', 'GetOverlayButtons', 'SendConsoleCommand', 'WaitConsoleText', 'OpenAndRefresh', 'EnsureView', 'DashboardDone', 'OverlayDone', 'MarkSteady', 'Tick', 'WaitForNextTick')) {
     $definition = $definitions | Where-Object Name -eq $name
     $body = $definition.Extent.Text.Replace('System.Windows.Automation.', 'THGLTest.Automation.').Replace('System.Windows.Forms.', 'THGLTest.Forms.')
     . ([scriptblock]::Create($body))
@@ -80,8 +86,11 @@ function ResetFixture {
     $script:overlayButtons = @('aion2 (overlay)'); $script:controlsVisible = $true
     $script:navigationCount = 0; $script:navigationWorks = $true
     $script:commandPath = $null; $script:nextHandle = 100
+    $script:steady = $null; $script:steadyRecheckSeconds = 30
+    $script:fixedFingerprint = $false; $script:appWindowVisible = $true
+    $script:getProcessCalls = 0; $script:processTableCalls = 0; $script:rootScans = 0
     $script:app = [pscustomobject]@{
-        Id=123; MainWindowHandle=[IntPtr]42; StartTime=[DateTime]'2026-01-01'
+        Id=123; MainWindowHandle=[IntPtr]42; StartTime=[DateTime]'2026-01-01'; HasExited=$false
         SessionId=[Diagnostics.Process]::GetCurrentProcess().SessionId
     }
     $script:windows.Add((NewWindow 'controller' 123 'Controller'))
@@ -131,15 +140,27 @@ function Log([string]$message) { $script:messages.Add($message) }
 function Start-Sleep {param($Milliseconds,$Seconds)}
 function Get-Process {
     param($Name,$ErrorAction)
+    $script:getProcessCalls++
     if ($script:hasApp) {
         # A process from another session must not win Select-Object -First 1.
         [pscustomobject]@{Id=999; SessionId=($script:app.SessionId+1); MainWindowHandle=[IntPtr]55; StartTime=$script:app.StartTime}
         $script:app
     }
 }
-function Get-CimInstance {
-    param($ClassName,$Filter,$ErrorAction)
-    if ($Filter -ne ('SessionId = ' + $script:app.SessionId)) { throw 'Session filter missing' }
+# Native seams (Toolhelp snapshot, EnumWindows) are replaced by inert fixtures.
+function LoadUiAssemblies { }
+function AppWindowPresent { return $script:appWindowVisible }
+function WindowFingerprint {
+    param([int[]]$ProcessIds)
+    # Default: always "changed", so ordinary tests exercise full ticks.
+    if (-not $script:fixedFingerprint) { return [Guid]::NewGuid().ToString('N') }
+    return (@($script:windows | Where-Object { $ProcessIds -contains $_.Snapshot.ProcessId } |
+        ForEach-Object { [string]$_.Snapshot.NativeWindowHandle + ':' + $_.Snapshot.Name }) -join "`n")
+}
+function GetProcessTable {
+    param([int]$SessionId)
+    $script:processTableCalls++
+    if ($SessionId -ne $script:app.SessionId) { throw 'Session filter missing' }
     # Grandchild listed first exercises transitive rather than one-pass matching.
     [pscustomobject]@{ProcessId=333; ParentProcessId=222}
     [pscustomobject]@{ProcessId=222; ParentProcessId=123}
@@ -224,7 +245,7 @@ function InvokeFixtureCommand {
 }
 [THGLTest.Forms.SendKeys]::OnSend = { InvokeFixtureCommand }
 $rootElement = [pscustomobject]@{}
-$rootElement | Add-Member ScriptMethod FindAll {param($scope,$condition); return $script:windows.ToArray()}
+$rootElement | Add-Member ScriptMethod FindAll {param($scope,$condition); $script:rootScans++; return $script:windows.ToArray()}
 [THGLTest.Automation.AutomationElement]::RootElement = $rootElement
 
 # 1. Retry a failed refresh on the existing window; do not repeatedly reload.
@@ -501,6 +522,115 @@ $navigationWorks = $true
 $overlayState.NextAttempt = [DateTime]::MinValue
 Tick
 Assert ($refreshStates['apps/aion2/overlay'].Ready) 'Overlay discovery did not recover after navigation became available'
+
+# 10. Steady state: confirmed views with unchanged windows skip all expensive discovery.
+ResetFixture
+$ready['dashboard'] = $true
+$fixedFingerprint = $true
+$overlay = NewWindow 'overlay' 222 'THGL Overlay'
+$windows.Add($overlay)
+Tick
+Assert ($null -ne $steady) 'Confirmed dashboard and overlay did not enter steady state'
+$cost = @($getProcessCalls, $processTableCalls, $rootScans, $navigationCount, $invokeCount)
+for ($index = 0; $index -lt 5; $index++) { Tick }
+Assert ((@($getProcessCalls, $processTableCalls, $rootScans, $navigationCount, $invokeCount) -join ',') -eq ($cost -join ',')) 'Steady state repeated process or UI discovery'
+# A recreated overlay window changes the fingerprint and is handled on the next tick.
+$windows.Remove($overlay) | Out-Null
+$overlay = NewWindow 'overlay' 222 'THGL Overlay'
+$windows.Add($overlay)
+Tick
+Assert ($reloadCounts['apps/aion2/overlay'] -eq 2) 'Recreated overlay was ignored in steady state'
+# Hiding the overlay wakes a full tick but keeps its completed proof.
+$windows.Remove($overlay) | Out-Null
+Tick
+$windows.Add($overlay)
+Tick
+Assert ($reloadCounts['apps/aion2/overlay'] -eq 2 -and $null -ne $steady) 'Hide/show in steady state reloaded or lost steady state'
+# A title change (e.g. map window for another game) wakes a full tick.
+$before = $rootScans
+$overlay.Snapshot.Name = 'Loftia Interactive Map - The Hidden Gaming Lair'
+Tick
+Assert ($rootScans -gt $before) 'Window title change did not wake a full tick'
+# The periodic recheck still runs (same-HWND game change discovered through Settings).
+$overlay.Snapshot.Name = 'THGL Overlay'
+Tick
+$steady.Until = [DateTime]::MinValue
+$overlayButtons = @('new-game (overlay)')
+Tick
+Assert ($reloadCounts['apps/new-game/overlay'] -eq 1) 'Periodic steady recheck did not discover a same-HWND game change'
+# An exited application is detected without waiting for the recheck interval.
+$app.HasExited = $true
+$hasApp = $false
+Tick
+Assert ($refreshStates.Count -eq 0 -and $null -eq $steady) 'Exited application was hidden by steady state'
+
+# Pending work never enters steady state.
+foreach ($pending in @('dashboard-retry', 'overlay-retry', 'ambiguous')) {
+    ResetFixture
+    $fixedFingerprint = $true
+    $ready['dashboard'] = $pending -ne 'dashboard-retry'
+    if ($pending -eq 'overlay-retry') { $ready['apps/aion2/overlay'] = $false }
+    if ($pending -eq 'ambiguous') { $overlayButtons = @('loftia (overlay)', 'aion2 (overlay)') }
+    $windows.Add((NewWindow 'overlay' 222 'THGL Overlay'))
+    Tick
+    Assert ($null -eq $steady) "Pending work entered steady state: $pending"
+}
+# A hidden/minimized-to-tray dashboard is waited for cheaply until a window appears.
+ResetFixture
+$fixedFingerprint = $true
+$windows.Remove($main) | Out-Null
+Tick
+Assert ($null -ne $steady) 'Missing dashboard window was polled with full discovery'
+$before = $processTableCalls
+Tick
+Assert ($processTableCalls -eq $before) 'Waiting for the dashboard repeated process discovery'
+$ready['dashboard'] = $true
+$windows.Add($main)
+Tick
+Assert ($refreshStates['dashboard'].Ready) 'Dashboard reappearance was not handled'
+
+# 11. Idle: without a TH.GL window, no process enumeration happens at all.
+ResetFixture
+$hasApp = $false
+$appWindowVisible = $false
+Tick; Tick
+Assert ($getProcessCalls -eq 0 -and $processTableCalls -eq 0 -and $rootScans -eq 0) 'Idle watchdog enumerated processes without a TH.GL window'
+$hasApp = $true
+$appWindowVisible = $true
+$ready['dashboard'] = $true
+Tick
+Assert ($refreshStates['dashboard'].Ready) 'Watchdog did not attach once TH.GL appeared'
+# Once the app is known, losing the visible window must not reset its completed proof.
+$appWindowVisible = $false
+Tick
+Assert ($refreshStates['dashboard'].Ready -and $reloadCounts['dashboard'] -eq 1) 'Known app was reset by the idle gate'
+
+# 12. Waiting: steady and idle waits are native; pending work keeps the short loop.
+ResetFixture
+$ready['dashboard'] = $true
+$fixedFingerprint = $true
+Tick
+# Production steady state holds a real Process object; the fixture app is a stand-in.
+$steady.App = [Diagnostics.Process]::GetCurrentProcess()
+[ThglNative]::LastWait = $null
+WaitForNextTick
+$parts = ([string][ThglNative]::LastWait).Split('|')
+Assert ($parts[0] -eq 'steady' -and [int]$parts[1] -eq 1000 -and [int]$parts[2] -gt 0 -and [int]$parts[2] -le 30000) "Steady wait not native/bounded: $([ThglNative]::LastWait)"
+$steady.Until = (Get-Date).AddMinutes(-5)
+[ThglNative]::LastWait = $null
+WaitForNextTick
+Assert ([ThglNative]::LastWait -eq 'steady|1000|0') 'Expired steady wait did not return immediately'
+ResetFixture
+$hasApp = $false; $appWindowVisible = $false
+Tick
+[ThglNative]::LastWait = $null; $trims = [ThglNative]::Trims
+WaitForNextTick
+Assert ([ThglNative]::LastWait -eq 'window|The Hidden Gaming Lair|1000|60000' -and [ThglNative]::Trims -eq $trims + 1) 'Idle wait not native or memory not trimmed'
+ResetFixture
+Tick   # dashboard pending: not steady, app known
+[ThglNative]::LastWait = $null
+WaitForNextTick
+Assert ([string]::IsNullOrEmpty([ThglNative]::LastWait)) 'Pending work used a long native wait'
 
 # 7. Distinct errors cannot grow the retry log dictionary without bound.
 ResetFixture
