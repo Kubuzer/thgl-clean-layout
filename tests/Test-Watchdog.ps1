@@ -213,8 +213,12 @@ function InvokeFixtureCommand {
         if ($command -notmatch "document\.readyState==='complete'" -or
             $command -notmatch "window\.__thglCleanLayoutDocument!==('[a-f0-9]+')" -or
             $command -notmatch "getPropertyValue\('--thgl-clean-layout'\)\.trim\(\)==='2'") { throw 'Missing current-CSS/new-document proof guard' }
-        if ($script:cssLoaded -and $script:documentComplete -and -not $script:documentTokens.ContainsKey($path)) {
+        $newDocument = $script:documentComplete -and -not $script:documentTokens.ContainsKey($path)
+        if ($script:cssLoaded -and $newDocument) {
             $script:outputs[$path] = @($(if ($script:echoOnly) { "'" + $token + "'" } else { $token }))
+        } elseif ($newDocument -and $command -match "if\(ready\)console\.info\('(THGL_NOCSS_[a-f0-9]+)'\)") {
+            # Probe timed out on a complete new document: the marker is genuinely absent.
+            $script:outputs[$path] = @($(if ($script:echoOnly) { "'" + $Matches[1] + "'" } else { $Matches[1] }))
         }
     } else { throw "Unexpected fixture Console command: $command" }
 }
@@ -339,6 +343,20 @@ $cssLoaded = $true
 $refreshStates['dashboard'].NextAttempt = [DateTime]::MinValue
 Tick
 Assert ($refreshStates['dashboard'].Ready -and $reloadCounts['dashboard'] -eq 1 -and $closeCount -eq 1) 'CSS readiness retry repeated reload or failed to close'
+
+# A loaded new document without the marker names the cause (e.g. an upstream stylesheet move).
+ResetFixture
+$ready['dashboard'] = $true
+$cssLoaded = $false
+Tick
+Assert (@($messages | Where-Object { $_ -like 'Retrying: dashboard: Override CSS not active*install.ps1*' }).Count -eq 1) 'Missing override CSS was not diagnosed'
+Assert (-not $refreshStates['dashboard'].Ready -and $closeCount -eq 0) 'Diagnosed missing CSS closed DevTools'
+# A document that never finished loading is not misdiagnosed as a missing override.
+ResetFixture
+$ready['dashboard'] = $true
+$documentComplete = $false
+Tick
+Assert (@($messages | Where-Object { $_ -like '*Override CSS not active*' }).Count -eq 0) 'Incomplete document misdiagnosed as missing CSS'
 
 # A setup/focus failure before reload dispatch must remain recoverable.
 ResetFixture

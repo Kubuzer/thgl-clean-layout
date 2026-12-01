@@ -29,11 +29,11 @@ class InstallTests(unittest.TestCase):
         self.root = self.base / 'override folder'
 
     def invoke(self, *, uninstall=False, phase='1', response='', fail_write=False,
-               fail_delete=False, root=None, success=True):
+               fail_delete=False, root=None, success=True, host='static.th.gl'):
         environment = dict(os.environ, THGL_TEST_REPO=str(REPO),
                            THGL_TEST_ROOT=str(root if root is not None else self.root),
                            THGL_TEST_UNINSTALL='1' if uninstall else '0',
-                           THGL_TEST_PHASE=phase, THGL_TEST_RESPONSE=response,
+                           THGL_TEST_PHASE=phase, THGL_TEST_RESPONSE=response, THGL_TEST_HOST=host,
                            THGL_TEST_FAIL_WRITE='1' if fail_write else '0',
                            THGL_TEST_FAIL_DELETE='1' if fail_delete else '0')
         result = subprocess.run([options.pwsh, '-NoLogo', '-NoProfile', '-NonInteractive',
@@ -79,6 +79,43 @@ class InstallTests(unittest.TestCase):
         self.assertFalse((self.root / 'watchdog.log.1').exists())
         self.invoke(uninstall=True)  # Idempotent and does not delete the sentinel.
         self.assertEqual(sentinel.read_text(), 'preserve')
+
+    def test_stylesheet_host_move_replaces_override_and_prunes_old_host(self):
+        # TH.GL moved chunks from static.th.gl to assets.th.gl; Overrides match by host.
+        self.invoke()
+        old = Path(self.manifest()['overrideFile'])
+        self.invoke(host='assets.th.gl')
+        new = Path(self.manifest()['overrideFile'])
+        self.assertEqual(new, self.root / 'assets.th.gl/_next/static/chunks/small1.css')
+        self.assertEqual(self.manifest()['sourceUrl'],
+                         'https://assets.th.gl/_next/static/chunks/small1.css')
+        self.assertTrue(new.read_text().endswith((REPO / 'clean-layout.css').read_text()))
+        self.assertFalse(old.exists())
+        self.assertFalse((self.root / 'static.th.gl').exists())
+        self.invoke(host='assets.th.gl', uninstall=True)
+        self.assertFalse(self.root.exists())
+
+    def test_lookalike_stylesheet_hosts_are_never_requested(self):
+        # The fixture throws on any request outside the expected th.gl URLs.
+        self.invoke(response='foreign-hosts', host='assets.th.gl')
+        self.assertEqual(Path(self.manifest()['overrideFile']).name, 'small1.css')
+
+    def test_manifest_cannot_select_a_non_thgl_host_directory(self):
+        self.invoke(host='assets.th.gl')
+        css = Path(self.manifest()['overrideFile'])
+        for host in ('evil.test', 'assets.th.gl.evil.test', 'ASSETS.th.gl', 'a.b.th.gl'):
+            with self.subTest(host=host):
+                target = self.root / host / '_next/static/chunks/small1.css'
+                target.parent.mkdir(parents=True, exist_ok=True)
+                target.write_bytes(css.read_bytes())
+                document = self.manifest()
+                document['overrideFile'] = str(target)
+                original = (self.root / 'manifest.json').read_bytes()
+                self.save_manifest(document)
+                before = self.snapshot()
+                self.invoke(uninstall=True, success=False, host='assets.th.gl')
+                self.assertEqual(self.snapshot(), before)
+                (self.root / 'manifest.json').write_bytes(original)
 
     def test_relative_root_and_trailing_separator(self):
         self.invoke(root=os.path.relpath(self.root, self.base) + os.sep)

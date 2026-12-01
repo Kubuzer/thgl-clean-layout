@@ -69,7 +69,8 @@ function GetManagedCssPath($Value) {
     $prefix = $InstallRoot + [IO.Path]::DirectorySeparatorChar
     if (-not $full.StartsWith($prefix, $pathComparison)) { throw 'overrideFile is outside InstallRoot.' }
     $relative = $full.Substring($prefix.Length)
-    if ($relative -cnotmatch '^static\.th\.gl[\\/]_next[\\/]static[\\/]chunks[\\/][A-Za-z0-9_-]+\.css$') {
+    # Chunks are served from a th.gl subdomain: static.th.gl until 2026-12, now assets.th.gl.
+    if ($relative -cnotmatch '^[a-z0-9-]+\.th\.gl[\\/]_next[\\/]static[\\/]chunks[\\/][A-Za-z0-9_-]+\.css$') {
         throw 'overrideFile is not a managed TH.GL stylesheet.'
     }
     AssertSafePath $full -Leaf
@@ -204,7 +205,7 @@ if (-not $Uninstall) {
         if (-not (Test-Path -LiteralPath $file -PathType Leaf)) { throw "Missing repository file: $file" }
     }
     $page = 'https://app.th.gl/dashboard'
-    $pattern = 'https://static\.th\.gl/_next/static/chunks/[A-Za-z0-9_-]+\.css'
+    $pattern = 'https://[a-z0-9-]+\.th\.gl/_next/static/chunks/[A-Za-z0-9_-]+\.css'
     $html = (Invoke-WebRequest -Uri $page -UseBasicParsing -TimeoutSec 25 -MaximumRedirection 0).Content
     $links = @([regex]::Matches($html, $pattern) | ForEach-Object { $_.Value } | Select-Object -Unique)
     if ($links.Count -eq 0 -or $links.Count -gt 32) { throw 'Unexpected number of dashboard stylesheets.' }
