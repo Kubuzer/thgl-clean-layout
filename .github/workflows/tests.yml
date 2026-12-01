@@ -22,3 +22,6 @@ jobs:
       - name: Watchdog logic with inert UI APIs
         shell: pwsh
         run: pwsh -NoLogo -NoProfile -NonInteractive -File tests/Test-Watchdog.ps1
+      - name: Native process and window probes (Windows PowerShell 5.1)
+        shell: powershell
+        run: powershell.exe -NoLogo -NoProfile -NonInteractive -ExecutionPolicy Bypass -File tests/Test-Native.ps1

@@ -118,7 +118,7 @@ If update or uninstall reports a modified or unrecognized file, preserve your ch
 | DevTools stays open or minimized | CSS or Console confirmation has not completed. Check folder access, close DevTools and fully quit TH.GL, then restart it. After an upstream layout/stylesheet change, update the tool. |
 | Log shows **Override CSS not active after reload** | The page loaded without the override. TH.GL may have moved or renamed its stylesheet (in December 2026 it moved from `static.th.gl` to `assets.th.gl`). Quit TH.GL and rerun `install.ps1` from the latest ZIP; keep the same Overrides folder. |
 | **Leave site?** warns about unsaved changes | Review those changes. Choose **Leave** yourself only if you want to discard them, or **Cancel** to retain them. The watchdog does not dismiss this warning automatically. |
-| Advertisement returns after a reload or game switch | Restart TH.GL to reapply the CSS. If a game reuses the same window, opening **Settings** can expose its new game button for discovery. |
+| Advertisement returns after a reload or game switch | Restart TH.GL to reapply the CSS. If a game reuses the same window, opening **Settings** can expose its new game button; it is picked up within about 30 seconds. |
 
 The log is `watchdog.log` in the folder printed by the installer. One previous log is retained as `watchdog.log.1`. For a bug report, include your TH.GL version, game identifier, what happened, and the relevant log lines after reviewing them for personal information.
 
@@ -127,7 +127,8 @@ The log is `watchdog.log` in the folder printed by the installer. One previous l
 - Manual acceptance: **one Windows 11 PC, TH.GL 23.23.0, Loftia**. Ad hiding, map operation, automatic DevTools closing, and overlay hide/show were checked. Other game identifiers have regression coverage; every game has not been manually tested.
 - Universal discovery applies to TH.GL's **shared overlay layout**. The tool selects a dashboard stylesheet currently shared by the tested overlay. A stylesheet host or name change is picked up by rerunning the installer; a different layout may need a tool update; missing CSS confirmation leaves DevTools open instead of claiming success.
 - Closing DevTools preserves the loaded document's styling. A later navigation or manual reload in the same window may lose Overrides. Restart TH.GL to reapply them.
-- The watcher waits two seconds between checks, with longer delays after failures. It reloads a new view once; initial ads and a brief focus change can occur during attachment.
+- While attaching, the watcher checks every two seconds, with longer delays after failures. It reloads a new view once; initial ads and a brief focus change can occur during attachment.
+- Once everything is confirmed, and while TH.GL is not running, it waits in native code: a once-per-second window check (no WMI, no UI Automation), plus a full recheck every 30 seconds while TH.GL runs. Measured on a 32-thread desktop: about 0.07% of one CPU core and 3 MB resident memory while idle, and about 0.25% of one core while TH.GL runs.
 - Installation uses the account's Documents folder, an administrator-protected watchdog in `Program Files\THGL-Clean-Layout`, and the **THGL Clean Layout** logon task. Managed paths must be ordinary filesystem directories, without symbolic links or junctions.
 
 This is an unofficial community project, not affiliated with or endorsed by TH.GL. Review the scripts and TH.GL's applicable terms before using it.
@@ -148,7 +149,13 @@ Watchdog fixtures use inert Windows APIs; they do not operate real windows or se
 pwsh -NoLogo -NoProfile -NonInteractive -File tests/Test-Watchdog.ps1
 ```
 
-CI runs the installer suite on Windows PowerShell 5.1 and PowerShell 7, plus watchdog fixtures on PowerShell 7. These checks do not replace manual Overrides permission, game UI, or logon acceptance.
+The native process and window probes run unmocked and read-only against the current desktop session:
+
+```text
+powershell.exe -NoProfile -ExecutionPolicy Bypass -File tests/Test-Native.ps1
+```
+
+CI runs the installer suite on Windows PowerShell 5.1 and PowerShell 7, plus watchdog fixtures on PowerShell 7 and the native probes on Windows PowerShell 5.1. These checks do not replace manual Overrides permission, game UI, or logon acceptance.
 
 Live staging downloads the current stylesheet into an isolated folder without registering a task or starting the watchdog:
 
