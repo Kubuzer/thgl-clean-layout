@@ -56,7 +56,7 @@ if ($parseErrors.Count) { throw ($parseErrors | Out-String) }
 $definitions = $ast.FindAll({param($node)
     $node -is [System.Management.Automation.Language.FunctionDefinitionAst]
 }, $true)
-foreach ($name in @('LogRetry', 'GetAppProcessIds', 'Windows', 'FindDevTools', 'ShowDeveloperTools', 'GetOverlayButtons', 'SendConsoleCommand', 'WaitConsoleText', 'OpenAndRefresh', 'EnsureView', 'DashboardDone', 'OverlayDone', 'MarkSteady', 'Tick', 'WaitForNextTick')) {
+foreach ($name in @('LogRetry', 'GetAppProcessIds', 'Windows', 'FindDevTools', 'ShowDeveloperTools', 'GetOverlayButtons', 'SendConsoleCommand', 'WaitConsoleText', 'OpenAndRefresh', 'EnsureView', 'DashboardDone', 'OverlayDone', 'MarkSteady', 'EnsureOverlay', 'DesktopRoute', 'EnsureDesktop', 'Tick', 'WaitForNextTick')) {
     $definition = $definitions | Where-Object Name -eq $name
     $body = $definition.Extent.Text.Replace('System.Windows.Automation.', 'THGLTest.Automation.').Replace('System.Windows.Forms.', 'THGLTest.Forms.')
     . ([scriptblock]::Create($body))
@@ -87,6 +87,8 @@ function ResetFixture {
     $script:navigationCount = 0; $script:navigationWorks = $true
     $script:commandPath = $null; $script:nextHandle = 100
     $script:steady = $null; $script:steadyRecheckSeconds = 30
+    $script:desktopUrls = @{}; $script:documentUrls = @{}; $script:documentUrlReads = 0
+    $script:desktopButtons = @()
     $script:fixedFingerprint = $false; $script:appWindowVisible = $true
     $script:getProcessCalls = 0; $script:processTableCalls = 0; $script:rootScans = 0
     $script:app = [pscustomobject]@{
@@ -109,10 +111,10 @@ function ResetFixture {
     [THGLTest.Forms.SendKeys]::Calls = 0
     [ThglForeground]::KeepFocus = $true
 }
-function NewWindow([string]$path, [int]$processId=222, [string]$title='') {
+function NewWindow([string]$path, [int]$processId=222, [string]$title='', [string]$className='') {
     if (-not $title) { $title = 'DevTools - app.th.gl/' + $path }
     $window = [pscustomobject]@{Path=$path; Closed=$false; Snapshot=[pscustomobject]@{
-        Name=$title; ProcessId=$processId; NativeWindowHandle=($script:nextHandle++)
+        Name=$title; ProcessId=$processId; NativeWindowHandle=($script:nextHandle++); ClassName=$className
     }}
     $window | Add-Member ScriptProperty Current {
         if ($this.Closed) { throw 'Stale Current access after Close' }
@@ -157,6 +159,16 @@ function WindowFingerprint {
     return (@($script:windows | Where-Object { $ProcessIds -contains $_.Snapshot.ProcessId } |
         ForEach-Object { [string]$_.Snapshot.NativeWindowHandle + ':' + $_.Snapshot.Name }) -join "`n")
 }
+function GetDocumentUrl {
+    param($window)
+    $script:documentUrlReads++
+    return $script:documentUrls[[long]$window.Current.NativeWindowHandle]
+}
+function NewDesktop([string]$url, [string]$title = 'Wuthering Waves', [int]$processId = 123) {
+    $window = NewWindow 'desktop' $processId $title 'THGLAppWindowClass'
+    $script:documentUrls[[long]$window.Snapshot.NativeWindowHandle] = $url
+    return $window
+}
 function GetProcessTable {
     param([int]$SessionId)
     $script:processTableCalls++
@@ -178,10 +190,12 @@ function FindControl {
         }
         return (& $script:realFindControl $outputParent $name $kind)
     }
-    if ($name -eq 'dashboard' -or ($script:controlsVisible -and $name -cin $script:overlayButtons)) {
+    if ($name -eq 'dashboard' -or ($script:controlsVisible -and ($name -cin $script:overlayButtons -or $name -cin $script:desktopButtons))) {
         if ($parent.Current.Name -ne 'The Hidden Gaming Lair' -or $parent.Current.ProcessId -ne $app.Id) { return $null }
         if ($name -eq 'dashboard' -and $script:failDashboard) { return $null }
-        $path = if ($name -eq 'dashboard') { 'dashboard' } else { 'apps/' + $name.Substring(0, $name.Length - 10) + '/overlay' }
+        $path = if ($name -eq 'dashboard') { 'dashboard' }
+            elseif ($name -cin $script:desktopButtons) { 'apps/' + $name }
+            else { 'apps/' + $name.Substring(0, $name.Length - 10) + '/overlay' }
         if (-not $script:ready.ContainsKey($path)) { $script:ready[$path] = $true }
         $button = [pscustomobject]@{Path=$path}
         $button | Add-Member ScriptMethod GetCurrentPattern {param($pattern); return $this}
@@ -631,6 +645,126 @@ Tick   # dashboard pending: not steady, app known
 [ThglNative]::LastWait = $null
 WaitForNextTick
 Assert ([string]::IsNullOrEmpty([ThglNative]::LastWait)) 'Pending work used a long native wait'
+
+# 13. Desktop mode: the map window's own URL names the game; no game list or title guessing.
+ResetFixture
+$ready['dashboard'] = $true
+$desktopButtons = @('wuthering-waves')
+$overlayButtons = @()
+$desktop = NewDesktop 'https://app.th.gl/apps/wuthering-waves'
+$windows.Add($desktop)
+Tick
+Assert ($refreshStates['apps/wuthering-waves'].Ready -and $reloadCounts['apps/wuthering-waves'] -eq 1) 'Desktop window was not refreshed'
+Assert ($refreshStates['apps/wuthering-waves'].ViewHandle -eq $desktop.Snapshot.NativeWindowHandle) 'Desktop proof not bound to its window'
+Assert ($closeCount -eq 2) 'Desktop DevTools not closed'
+$reads = $documentUrlReads
+Tick
+Assert ($reloadCounts['apps/wuthering-waves'] -eq 1 -and $documentUrlReads -eq $reads) 'Confirmed desktop reloaded or URL re-read for an unchanged window'
+# Steady once the desktop view is confirmed.
+ResetFixture
+$ready['dashboard'] = $true
+$fixedFingerprint = $true
+$desktopButtons = @('wuthering-waves')
+$windows.Add((NewDesktop 'https://app.th.gl/apps/wuthering-waves'))
+Tick
+Assert ($null -ne $steady) 'Confirmed desktop view did not enter steady state'
+# A pending desktop view keeps the short loop.
+ResetFixture
+$ready['dashboard'] = $true
+$fixedFingerprint = $true
+$desktopButtons = @('wuthering-waves')
+$ready['apps/wuthering-waves'] = $false
+$windows.Add((NewDesktop 'https://app.th.gl/apps/wuthering-waves'))
+Tick
+Assert ($null -eq $steady -and -not $refreshStates['apps/wuthering-waves'].Ready) 'Pending desktop view entered steady state'
+
+# Both mode: overlay and desktop are separate views of the same game.
+ResetFixture
+$ready['dashboard'] = $true
+$fixedFingerprint = $true
+$overlayButtons = @('wuthering-waves (overlay)')
+$desktopButtons = @('wuthering-waves')
+$windows.Add((NewWindow 'overlay' 222 'THGL Overlay'))
+$windows.Add((NewDesktop 'https://app.th.gl/apps/wuthering-waves'))
+Tick
+Assert ($refreshStates['apps/wuthering-waves/overlay'].Ready -and $refreshStates['apps/wuthering-waves'].Ready) 'Both mode did not refresh overlay and desktop'
+Assert ($null -ne $steady) 'Both mode did not enter steady state'
+
+# An overlay window using the same class is not mistaken for a desktop view.
+ResetFixture
+$ready['dashboard'] = $true
+$overlayButtons = @('aion2 (overlay)')
+$windows.Add((NewDesktop 'https://app.th.gl/apps/aion2/overlay' 'THGL Overlay' 222))
+Tick
+Assert ($refreshStates['apps/aion2/overlay'].Ready -and -not $refreshStates.ContainsKey('apps/aion2')) 'Overlay URL became a desktop view'
+
+# Untrusted or malformed URLs never become a route, button name, or command.
+foreach ($url in @('https://evil.test/apps/loftia', 'http://app.th.gl/apps/loftia', 'https://app.th.gl.evil.test/apps/loftia',
+    'https://app.th.gl/apps/../dashboard', 'https://app.th.gl/apps/Loftia', 'https://app.th.gl/apps/loftia/extra',
+    'https://app.th.gl/apps/a--b', 'https://app.th.gl/apps/-loftia', 'https://app.th.gl/dashboard', 'https://app.th.gl/apps/',
+    ('https://app.th.gl/apps/' + ('a' * 65)), "https://app.th.gl/apps/x';evil", '')) {
+    ResetFixture
+    $ready['dashboard'] = $true
+    $desktopButtons = @('loftia', 'dashboard', 'a--b', ('a' * 65))
+    $windows.Add((NewDesktop $url))
+    Tick
+    Assert (@($refreshStates.Keys | Where-Object { $_ -like 'apps/*' }).Count -eq 0) "Invalid desktop URL accepted: $url"
+}
+foreach ($url in @('https://app.th.gl/apps/loftia/', 'https://app.th.gl/apps/loftia?map=world', 'https://app.th.gl/apps/new-game-42#x')) {
+    ResetFixture
+    $ready['dashboard'] = $true
+    $desktopButtons = @('loftia', 'new-game-42')
+    $windows.Add((NewDesktop $url))
+    Tick
+    Assert (@($refreshStates.Keys | Where-Object { $_ -like 'apps/*' -and $refreshStates[$_].Ready }).Count -eq 1) "Valid desktop URL rejected: $url"
+}
+
+# Only THGLApp's own map-class windows are inspected.
+ResetFixture
+$ready['dashboard'] = $true
+$desktopButtons = @('loftia')
+$windows.Add((NewDesktop 'https://app.th.gl/apps/loftia' 'Loftia' 999))
+$plain = NewWindow 'other' 123 'Loftia'
+$documentUrls[[long]$plain.Snapshot.NativeWindowHandle] = 'https://app.th.gl/apps/loftia'
+$windows.Add($plain)
+Tick
+Assert (-not $refreshStates.ContainsKey('apps/loftia')) 'Foreign process or non-map window became a desktop view'
+
+# An unreadable URL (page still loading) is retried, not cached as "not a desktop".
+ResetFixture
+$ready['dashboard'] = $true
+$fixedFingerprint = $true
+$desktopButtons = @('loftia')
+$desktop = NewDesktop $null 'Loftia'
+$windows.Add($desktop)
+Tick
+Assert ($null -eq $steady) 'Unreadable desktop URL entered steady state'
+$documentUrls[[long]$desktop.Snapshot.NativeWindowHandle] = 'https://app.th.gl/apps/loftia'
+Tick
+Assert ($refreshStates['apps/loftia'].Ready) 'Desktop URL was not retried after loading'
+
+# Switching games in the same desktop window (title changes) drops the previous proof.
+ResetFixture
+$ready['dashboard'] = $true
+$desktopButtons = @('loftia', 'aion2')
+$desktop = NewDesktop 'https://app.th.gl/apps/loftia' 'Loftia'
+$windows.Add($desktop)
+Tick
+$desktop.Snapshot.Name = 'Aion 2'
+$documentUrls[[long]$desktop.Snapshot.NativeWindowHandle] = 'https://app.th.gl/apps/aion2'
+Tick
+Assert ($refreshStates['apps/aion2'].Ready -and -not $refreshStates.ContainsKey('apps/loftia')) 'Desktop game switch reused or kept prior proof'
+
+# Two desktop map windows: ambiguous, no guess; the dashboard and overlay still work.
+ResetFixture
+$ready['dashboard'] = $true
+$desktopButtons = @('loftia', 'aion2')
+$windows.Add((NewDesktop 'https://app.th.gl/apps/loftia' 'Loftia'))
+$windows.Add((NewDesktop 'https://app.th.gl/apps/aion2' 'Aion 2'))
+$windows.Add((NewWindow 'overlay' 222 'THGL Overlay'))
+Tick
+Assert (@($refreshStates.Keys | Where-Object { $_ -like 'apps/*' -and $_ -notlike 'apps/*/overlay' }).Count -eq 0) 'Multiple desktop windows guessed a game'
+Assert ($refreshStates['apps/aion2/overlay'].Ready -and $refreshStates['dashboard'].Ready) 'Desktop ambiguity blocked other views'
 
 # 7. Distinct errors cannot grow the retry log dictionary without bound.
 ResetFixture

@@ -7,3 +7,6 @@ div[class~="w-[360px]"]:has(#thgl-dashboard) { display: none !important; }
 /* Shared TH.GL game overlays: hide only the small/large advertisement container. */
 div.fixed:has([id^="thgl-"][id$="-overlay-overlay-small"]),
 div.fixed:has([id^="thgl-"][id$="-overlay-overlay-large"]) { display: none !important; }
+
+/* Desktop mode map window (separate/second-screen window): every desktop ad variant. */
+div.fixed:has([id^="thgl-"][id*="-desktop-"]) { display: none !important; }
