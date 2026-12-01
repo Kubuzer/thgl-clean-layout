@@ -16,8 +16,17 @@ public static class ThglForeground {
     [DllImport("user32.dll")] public static extern bool SetForegroundWindow(IntPtr h);
     [DllImport("user32.dll")] public static extern IntPtr GetForegroundWindow();
     [DllImport("user32.dll")] public static extern bool IsWindow(IntPtr h);
+    [DllImport("user32.dll")] public static extern bool IsIconic(IntPtr h);
+    [DllImport("user32.dll")] static extern bool ShowWindow(IntPtr h, int command);
     [DllImport("user32.dll")] static extern uint GetWindowThreadProcessId(IntPtr h, out uint processId);
     public static int WindowProcessId(IntPtr h) { uint id; return GetWindowThreadProcessId(h, out id) != 0 ? (int)id : 0; }
+    // SW_SHOWMINNOACTIVE: minimize without activating any window.
+    public static void Minimize(IntPtr h) { ShowWindow(h, 7); }
+    public static bool TrySetForegroundWindow(IntPtr h) {
+        SetForegroundWindow(h);
+        System.Threading.Thread.Sleep(50);
+        return GetForegroundWindow() == h;
+    }
 }
 // Cheap native probes: no WMI service and no UI Automation in the steady-state loop.
 public static class ThglNative {
@@ -250,32 +259,34 @@ function FindDevTools([string]$path) {
     return $null
 }
 function RememberWindows($main) {
-    # Before the first window change in a tick: what was in front, and was the dashboard minimized.
+    # Before the first window change in a tick: what was in front, and whether the user was working in TH.GL.
     if ($script:attachContext) { return }
-    $minimized = $false
-    try {
-        $minimized = $main.GetCurrentPattern([System.Windows.Automation.WindowPattern]::Pattern).Current.WindowVisualState -eq
-            [System.Windows.Automation.WindowVisualState]::Minimized
-    } catch { }
-    $script:attachContext = @{Foreground=[ThglForeground]::GetForegroundWindow(); Main=$main; MainMinimized=$minimized}
+    $foreground = [ThglForeground]::GetForegroundWindow()
+    $owner = [ThglForeground]::WindowProcessId($foreground)
+    $script:attachContext = @{Foreground=$foreground; MainHandle=[IntPtr][long]$main.Current.NativeWindowHandle
+        ThglActive=($owner -ne 0 -and $appProcessIds.ContainsKey($owner))}
 }
 function RestoreAfterAttach {
-    # Put TH.GL back where it was and return focus, but never take it from an app the user switched to.
+    # Hide the dashboard unless the user was working in TH.GL, and return focus to the previous window,
+    # but never take focus from an app the user switched to meanwhile. The outcome is logged once.
     $context = $script:attachContext
     $script:attachContext = $null
     if (-not $context) { return }
     try {
-        if ($context.MainMinimized) {
-            $context.Main.GetCurrentPattern([System.Windows.Automation.WindowPattern]::Pattern).SetWindowVisualState(
-                [System.Windows.Automation.WindowVisualState]::Minimized)
+        $outcome = @()
+        if (-not $context.ThglActive) {
+            [ThglForeground]::Minimize($context.MainHandle)
+            $outcome += $(if ([ThglForeground]::IsIconic($context.MainHandle)) { 'dashboard hidden' } else { 'dashboard could not be hidden' })
         }
         $previous = $context.Foreground
         $now = [ThglForeground]::GetForegroundWindow()
-        $nowOwner = [ThglForeground]::WindowProcessId($now)
-        if ($previous -ne [IntPtr]::Zero -and $now -ne $previous -and [ThglForeground]::IsWindow($previous) -and
-            ($nowOwner -eq 0 -or $appProcessIds.ContainsKey($nowOwner))) {
-            [void][ThglForeground]::SetForegroundWindow($previous)
+        if ($previous -ne [IntPtr]::Zero -and $now -ne $previous -and [ThglForeground]::IsWindow($previous)) {
+            $nowOwner = [ThglForeground]::WindowProcessId($now)
+            if ($nowOwner -eq 0 -or $appProcessIds.ContainsKey($nowOwner)) {
+                $outcome += $(if ([ThglForeground]::TrySetForegroundWindow($previous)) { 'focus returned' } else { 'focus could not be returned' })
+            } else { $outcome += 'focus kept on another app' }
         }
+        if ($outcome.Count) { Log ('After attach: ' + ($outcome -join '; ')) }
     } catch { Log "Could not restore windows after attach: $($_.Exception.Message)" }
 }
 function ShowDeveloperTools($main) {

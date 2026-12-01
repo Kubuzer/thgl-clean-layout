@@ -82,6 +82,13 @@ try {
     [void][ThglTestWindow]::ShowWindow($form.Handle, 4)
     if ([ThglTestWindow]::IsWindowVisible($form.Handle)) {
         Assert ((WindowFingerprint @(2147483000)) -like ('*' + $form.Handle.ToInt64() + ':*:THGL Overlay*')) 'Overlay caption from an unknown process was ignored'
+        # Minimize without activation really minimizes (and never takes the foreground).
+        $foregroundBefore = [ThglForeground]::GetForegroundWindow()
+        Assert (-not [ThglForeground]::IsIconic($form.Handle)) 'Shown test window reported minimized'
+        [ThglForeground]::Minimize($form.Handle)
+        Assert ([ThglForeground]::IsIconic($form.Handle)) 'Minimize did not minimize the window'
+        Assert ([ThglForeground]::GetForegroundWindow() -eq $foregroundBefore) 'Minimize changed the foreground window'
+        [void][ThglTestWindow]::ShowWindow($form.Handle, 4)
         $form.Text = 'Unrelated tool window'
         Assert (-not ((WindowFingerprint @(2147483000)) -like ('*' + $form.Handle.ToInt64() + ':*'))) 'Unrelated caption from an unknown process was included'
     } else { Write-Warning 'Test window could not be shown; caption probe skipped.' }
