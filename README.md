@@ -116,6 +116,7 @@ If update or uninstall reports a modified or unrecognized file, preserve your ch
 | Advertisement remains visible | Confirm the task is Running, then check the log and the active overlay's Overrides folder. Startup can require retries; completed views are not reloaded on every check. |
 | No game overlay entry | Open a supported game's TH.GL overlay first. Keep one eligible map/overlay window open; multiple windows or game buttons are treated as ambiguous. |
 | DevTools stays open or minimized | CSS or Console confirmation has not completed. Check folder access, close DevTools and fully quit TH.GL, then restart it. After an upstream layout/stylesheet change, update the tool. |
+| Log shows **Override CSS not active after reload** | The page loaded without the override. TH.GL may have moved or renamed its stylesheet (in December 2026 it moved from `static.th.gl` to `assets.th.gl`). Quit TH.GL and rerun `install.ps1` from the latest ZIP; keep the same Overrides folder. |
 | **Leave site?** warns about unsaved changes | Review those changes. Choose **Leave** yourself only if you want to discard them, or **Cancel** to retain them. The watchdog does not dismiss this warning automatically. |
 | Advertisement returns after a reload or game switch | Restart TH.GL to reapply the CSS. If a game reuses the same window, opening **Settings** can expose its new game button for discovery. |
 
@@ -124,7 +125,7 @@ The log is `watchdog.log` in the folder printed by the installer. One previous l
 ## Compatibility and limits
 
 - Manual acceptance: **one Windows 11 PC, TH.GL 23.23.0, Loftia**. Ad hiding, map operation, automatic DevTools closing, and overlay hide/show were checked. Other game identifiers have regression coverage; every game has not been manually tested.
-- Universal discovery applies to TH.GL's **shared overlay layout**. The tool selects a dashboard stylesheet currently shared by the tested overlay. A different layout or stylesheet may need an update; missing CSS confirmation leaves DevTools open instead of claiming success.
+- Universal discovery applies to TH.GL's **shared overlay layout**. The tool selects a dashboard stylesheet currently shared by the tested overlay. A stylesheet host or name change is picked up by rerunning the installer; a different layout may need a tool update; missing CSS confirmation leaves DevTools open instead of claiming success.
 - Closing DevTools preserves the loaded document's styling. A later navigation or manual reload in the same window may lose Overrides. Restart TH.GL to reapply them.
 - The watcher waits two seconds between checks, with longer delays after failures. It reloads a new view once; initial ads and a brief focus change can occur during attachment.
 - Installation uses the account's Documents folder, an administrator-protected watchdog in `Program Files\THGL-Clean-Layout`, and the **THGL Clean Layout** logon task. Managed paths must be ordinary filesystem directories, without symbolic links or junctions.

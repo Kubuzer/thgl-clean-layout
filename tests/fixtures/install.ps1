@@ -3,10 +3,21 @@ $ErrorActionPreference = 'Stop'
 function Invoke-WebRequest {
     param($Uri, [switch]$UseBasicParsing, $TimeoutSec, $MaximumRedirection)
     if ($MaximumRedirection -ne 0) { throw 'Fixture requires redirects disabled.' }
-    $small = "https://static.th.gl/_next/static/chunks/small$env:THGL_TEST_PHASE.css"
-    $large = 'https://static.th.gl/_next/static/chunks/large.css'
+    $cssHost = if ($env:THGL_TEST_HOST) { $env:THGL_TEST_HOST } else { 'static.th.gl' }
+    $small = "https://$cssHost/_next/static/chunks/small$env:THGL_TEST_PHASE.css"
+    $large = "https://$cssHost/_next/static/chunks/large.css"
     switch ($Uri) {
-        'https://app.th.gl/dashboard' { return @{Content = "<link href='$large'><link href='$small'>"} }
+        'https://app.th.gl/dashboard' {
+            $html = "<link href='$large'><link href='$small'>"
+            if ($env:THGL_TEST_RESPONSE -eq 'foreign-hosts') {
+                # Smaller lookalikes would win the size selection if their host were accepted.
+                foreach ($foreign in @('https://static.th.gl.evil.test', 'https://evil.test', 'https://a.b.th.gl',
+                    'https://evilth.gl', 'http://assets.th.gl', 'https://ASSETS.th.gl')) {
+                    $html += "<link href='$foreign/_next/static/chunks/tiny.css'>"
+                }
+            }
+            return @{Content = $html}
+        }
         $small {
             $content = 'body { color: black; }'
             $type = 'text/css; charset=utf-8'

@@ -174,10 +174,13 @@ function SendConsoleCommand($dev, [string]$command, $reloadState = $null) {
     if ($reloadState) { $reloadState.ReloadRequested = $true }
     [System.Windows.Forms.SendKeys]::SendWait('{ENTER}')
 }
-function WaitConsoleText($dev, [string]$token) {
-    for ($i = 0; $i -lt 20; $i++) {
+function WaitConsoleText($dev, [string]$token, [string]$missToken = $null) {
+    for ($i = 0; $i -lt 25; $i++) {
         # Exact output text differs from the Console's quoted command echo.
         if (FindControl $dev $token ([System.Windows.Automation.ControlType]::Text)) { return }
+        if ($missToken -and (FindControl $dev $missToken ([System.Windows.Automation.ControlType]::Text))) {
+            throw 'Override CSS not active after reload; check Sources > Overrides folder access, or rerun install.ps1 if TH.GL changed its stylesheet URL'
+        }
         Start-Sleep -Milliseconds 300
     }
     throw 'Console confirmation not received; DevTools left open'
@@ -219,11 +222,13 @@ function OpenAndRefresh([string]$buttonName, [string]$path, $main, $state) {
             Log "Reload requested $path"
         }
         $ack = 'THGL_CSS_' + [Guid]::NewGuid().ToString('N')
-        $probe = "(()=>{let n=0;const t=setInterval(()=>{if(document.readyState==='complete'&&window.__thglCleanLayoutDocument!=='" +
-            $state.DocumentToken + "'&&getComputedStyle(document.documentElement).getPropertyValue('--thgl-clean-layout').trim()==='2'){clearInterval(t);console.info('" +
-            $ack + "');}else if(++n>=50){clearInterval(t);}},100);})()"
+        $miss = 'THGL_NOCSS_' + [Guid]::NewGuid().ToString('N')
+        # The miss token is only emitted for a complete new document, so slow loads stay generic.
+        $probe = "(()=>{let n=0;const t=setInterval(()=>{const ready=document.readyState==='complete'&&window.__thglCleanLayoutDocument!=='" +
+            $state.DocumentToken + "';if(ready&&getComputedStyle(document.documentElement).getPropertyValue('--thgl-clean-layout').trim()==='2'){clearInterval(t);console.info('" +
+            $ack + "');}else if(++n>=50){clearInterval(t);if(ready)console.info('" + $miss + "');}},100);})()"
         SendConsoleCommand $dev $probe
-        WaitConsoleText $dev $ack
+        WaitConsoleText $dev $ack $miss
         $state.CssConfirmed = $true
         $windowPattern.Close()
         for ($i = 0; $i -lt 20; $i++) {
