@@ -60,7 +60,7 @@ if ($parseErrors.Count) { throw ($parseErrors | Out-String) }
 $definitions = $ast.FindAll({param($node)
     $node -is [System.Management.Automation.Language.FunctionDefinitionAst]
 }, $true)
-foreach ($name in @('CssMarker', 'WaitConsoleEither', 'LogRetry', 'GetAppProcessIds', 'Windows', 'FindDevTools', 'ShowDeveloperTools', 'GetOverlayButtons', 'SendConsoleCommand', 'WaitConsoleText', 'OpenAndRefresh', 'EnsureView', 'DashboardDone', 'OverlayDone', 'MarkSteady', 'EnsureOverlay', 'DesktopRoute', 'EnsureDesktop', 'RememberWindows', 'RestoreAfterAttach', 'TickCore', 'Tick', 'WaitForNextTick')) {
+foreach ($name in @('CssMarker', 'WaitConsoleAny', 'LogRetry', 'GetAppProcessIds', 'Windows', 'FindDevTools', 'ShowDeveloperTools', 'GetOverlayButtons', 'SendConsoleCommand', 'OpenAndRefresh', 'EnsureView', 'DashboardDone', 'OverlayDone', 'MarkSteady', 'EnsureOverlay', 'DesktopRoute', 'EnsureDesktop', 'RememberWindows', 'RestoreAfterAttach', 'TickCore', 'Tick', 'WaitForNextTick')) {
     $definition = $definitions | Where-Object Name -eq $name
     $body = $definition.Extent.Text.Replace('System.Windows.Automation.', 'THGLTest.Automation.').Replace('System.Windows.Forms.', 'THGLTest.Forms.')
     . ([scriptblock]::Create($body))
@@ -84,7 +84,7 @@ function ResetFixture {
     $script:mainRestores = 0
     $script:closeCount = 0; $script:reloadCounts = @{}
     $script:documentTokens = @{}; $script:outputs = @{}
-    $script:cssLoaded = $true; $script:reloadCompletes = $true; $script:documentComplete = $true
+    $script:cssLoaded = $true; $script:reloadCompletes = $true; $script:documentComplete = $true; $script:reloadLost = $false
     $script:echoOnly = $false; $script:closeWorks = $true
     $script:failReloadFocus = $false
     $script:overlayButtons = @('aion2 (overlay)'); $script:controlsVisible = $true
@@ -258,19 +258,25 @@ function InvokeFixtureCommand {
         $answer = if ($styledNow) { $Matches[3] } else { $Matches[4] }
         $script:outputs[$path] = @($(if ($script:echoOnly) { "'" + $answer + "'" } else { $answer }))
     } elseif ($command -eq 'location.reload()') {
+        # A lost Enter or a blocked navigation leaves the old document in place.
+        if ($script:reloadLost) { return }
         $script:reloadCounts[$path] = 1 + $script:reloadCounts[$path]
         if ($script:reloadCompletes) { $script:documentTokens.Remove($path); $script:outputs.Remove($path) }
     } elseif ($command -match "console\.info\('(THGL_CSS_[a-f0-9]+)'\)") {
         $token = $Matches[1]
         # Inert browser simulation: production command must contain every proof guard.
         if ($command -notmatch "document\.readyState==='complete'" -or
-            $command -notmatch "window\.__thglCleanLayoutDocument!==('[a-f0-9]+')" -or
+            $command -notmatch "const old=window\.__thglCleanLayoutDocument==='[a-f0-9]+'" -or
+            $command -notmatch "document\.readyState==='complete'&&!old" -or
             $command -notmatch ("getPropertyValue\('--thgl-clean-layout'\)\.trim\(\)==='" + $script:cssFileMarker + "'")) { throw 'Missing current-CSS/new-document proof guard' }
         $newDocument = $script:documentComplete -and -not $script:documentTokens.ContainsKey($path)
         if ($script:cssLoaded -and $newDocument) {
             $script:outputs[$path] = @($(if ($script:echoOnly) { "'" + $token + "'" } else { $token }))
         } elseif ($newDocument -and $command -match "if\(ready\)console\.info\('(THGL_NOCSS_[a-f0-9]+)'\)") {
             # Probe timed out on a complete new document: the marker is genuinely absent.
+            $script:outputs[$path] = @($(if ($script:echoOnly) { "'" + $Matches[1] + "'" } else { $Matches[1] }))
+        } elseif ($script:documentTokens.ContainsKey($path) -and $command -match "else if\(old\)console\.info\('(THGL_OLD_[a-f0-9]+)'\)") {
+            # Probe timed out while the armed (old) document is still loaded: the reload never happened.
             $script:outputs[$path] = @($(if ($script:echoOnly) { "'" + $Matches[1] + "'" } else { $Matches[1] }))
         }
     } else { throw "Unexpected fixture Console command: $command" }
@@ -898,6 +904,30 @@ $overlayState.NextAttempt = [DateTime]::MinValue
 Tick
 Assert ($navigationCount -gt 1 -and $main.VisualState -eq [THGLTest.Automation.WindowVisualState]::Minimized) 'Settings navigation left the dashboard restored'
 Assert ([ThglForeground]::Foreground -eq $game) 'Settings navigation kept focus'
+
+# 16. A reload that never happened (lost Enter, blocked navigation) is detected and sent again.
+ResetFixture
+$ready['dashboard'] = $true
+$reloadLost = $true
+Tick
+Assert (-not $refreshStates['dashboard'].Ready -and -not $refreshStates['dashboard'].ReloadRequested) 'Lost reload left the watchdog waiting for a new document forever'
+Assert (@($messages | Where-Object { $_ -like 'Retrying: dashboard: Page did not reload*' }).Count -eq 1) 'Lost reload was not logged'
+Assert ($closeCount -eq 0) 'Lost reload closed DevTools'
+$reloadLost = $false
+$refreshStates['dashboard'].NextAttempt = [DateTime]::MinValue
+Tick
+Assert ($refreshStates['dashboard'].Ready -and $reloadCounts['dashboard'] -eq 1 -and $closeCount -eq 1) 'Lost reload was not sent again'
+# A slow new page (reload happened, not complete yet) is not mistaken for the old one.
+ResetFixture
+$ready['dashboard'] = $true
+$documentComplete = $false
+Tick
+Assert ($refreshStates['dashboard'].ReloadRequested -and $reloadCounts['dashboard'] -eq 1) 'Slow page reset the reload state'
+Assert (@($messages | Where-Object { $_ -like '*Page did not reload*' }).Count -eq 0) 'Slow page reported as not reloaded'
+$documentComplete = $true
+$refreshStates['dashboard'].NextAttempt = [DateTime]::MinValue
+Tick
+Assert ($refreshStates['dashboard'].Ready -and $reloadCounts['dashboard'] -eq 1) 'Slow page was reloaded twice or never confirmed'
 
 # 7. Distinct errors cannot grow the retry log dictionary without bound.
 ResetFixture

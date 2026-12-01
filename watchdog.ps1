@@ -336,22 +336,11 @@ function CssMarker {
     # so a page still carrying older rules is reloaded instead of accepted.
     return '3'
 }
-function WaitConsoleEither($dev, [string]$first, [string]$second) {
+function WaitConsoleAny($dev, [string[]]$tokens) {
+    # Returns the first token printed as Console output (its exact text differs from the quoted command echo).
     for ($i = 0; $i -lt 25; $i++) {
-        # Exact output text differs from the Console's quoted command echo.
-        foreach ($token in @($first, $second)) {
+        foreach ($token in $tokens) {
             if (FindControl $dev $token ([System.Windows.Automation.ControlType]::Text)) { return $token }
-        }
-        Start-Sleep -Milliseconds 300
-    }
-    throw 'Console confirmation not received; DevTools left open'
-}
-function WaitConsoleText($dev, [string]$token, [string]$missToken = $null) {
-    for ($i = 0; $i -lt 25; $i++) {
-        # Exact output text differs from the Console's quoted command echo.
-        if (FindControl $dev $token ([System.Windows.Automation.ControlType]::Text)) { return }
-        if ($missToken -and (FindControl $dev $missToken ([System.Windows.Automation.ControlType]::Text))) {
-            throw 'Override CSS not active after reload; check Sources > Overrides folder access, or rerun install.ps1 if TH.GL changed its stylesheet URL'
         }
         Start-Sleep -Milliseconds 300
     }
@@ -395,7 +384,7 @@ function OpenAndRefresh([string]$buttonName, [string]$path, $main, $state) {
             # One command arms the reload proof and reports whether this page already has the current CSS.
             SendConsoleCommand $dev ("window.__thglCleanLayoutDocument='" + $state.DocumentToken + "';console.info(document.readyState==='complete'&&" +
                 $marker + "?'" + $styled + "':'" + $armed + "')")
-            if ((WaitConsoleEither $dev $styled $armed) -eq $styled) {
+            if ((WaitConsoleAny $dev @($styled, $armed)) -eq $styled) {
                 $alreadyStyled = $true
             } else {
                 SendConsoleCommand $dev 'location.reload()' $state
@@ -405,12 +394,23 @@ function OpenAndRefresh([string]$buttonName, [string]$path, $main, $state) {
         if (-not $alreadyStyled) {
             $ack = 'THGL_CSS_' + [Guid]::NewGuid().ToString('N')
             $miss = 'THGL_NOCSS_' + [Guid]::NewGuid().ToString('N')
-            # The miss token is only emitted for a complete new document, so slow loads stay generic.
-            $probe = "(()=>{let n=0;const t=setInterval(()=>{const ready=document.readyState==='complete'&&window.__thglCleanLayoutDocument!=='" +
-                $state.DocumentToken + "';if(ready&&" + $marker + "){clearInterval(t);console.info('" +
-                $ack + "');}else if(++n>=50){clearInterval(t);if(ready)console.info('" + $miss + "');}},100);})()"
+            $stale = 'THGL_OLD_' + [Guid]::NewGuid().ToString('N')
+            # After 5 s: a complete new page without the marker reports a miss; the armed (old) page
+            # still being loaded proves the reload never happened. A slow new page stays silent.
+            # The deadline is wall-clock time: background windows throttle timers.
+            $probe = "(()=>{const end=Date.now()+5000;const t=setInterval(()=>{const old=window.__thglCleanLayoutDocument==='" + $state.DocumentToken +
+                "';const ready=document.readyState==='complete'&&!old;if(ready&&" + $marker + "){clearInterval(t);console.info('" +
+                $ack + "');}else if(Date.now()>=end){clearInterval(t);if(ready)console.info('" + $miss + "');else if(old)console.info('" + $stale + "');}},100);})()"
             SendConsoleCommand $dev $probe
-            WaitConsoleText $dev $ack $miss
+            $result = WaitConsoleAny $dev @($ack, $miss, $stale)
+            if ($result -eq $miss) {
+                throw 'Override CSS not active after reload; check Sources > Overrides folder access, or rerun install.ps1 if TH.GL changed its stylesheet URL'
+            }
+            if ($result -eq $stale) {
+                # Proven: the old document is still loaded. Re-arm and send the reload again next attempt.
+                $state.ReloadRequested = $false
+                throw 'Page did not reload; the reload will be sent again'
+            }
         }
         $state.CssConfirmed = $true
         $windowPattern.Close()
