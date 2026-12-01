@@ -56,7 +56,7 @@ if ($parseErrors.Count) { throw ($parseErrors | Out-String) }
 $definitions = $ast.FindAll({param($node)
     $node -is [System.Management.Automation.Language.FunctionDefinitionAst]
 }, $true)
-foreach ($name in @('LogRetry', 'GetAppProcessIds', 'Windows', 'FindDevTools', 'ShowDeveloperTools', 'GetOverlayButtons', 'SendConsoleCommand', 'WaitConsoleText', 'OpenAndRefresh', 'EnsureView', 'DashboardDone', 'OverlayDone', 'MarkSteady', 'EnsureOverlay', 'DesktopRoute', 'EnsureDesktop', 'Tick', 'WaitForNextTick')) {
+foreach ($name in @('CssMarker', 'WaitConsoleEither', 'LogRetry', 'GetAppProcessIds', 'Windows', 'FindDevTools', 'ShowDeveloperTools', 'GetOverlayButtons', 'SendConsoleCommand', 'WaitConsoleText', 'OpenAndRefresh', 'EnsureView', 'DashboardDone', 'OverlayDone', 'MarkSteady', 'EnsureOverlay', 'DesktopRoute', 'EnsureDesktop', 'Tick', 'WaitForNextTick')) {
     $definition = $definitions | Where-Object Name -eq $name
     $body = $definition.Extent.Text.Replace('System.Windows.Automation.', 'THGLTest.Automation.').Replace('System.Windows.Forms.', 'THGLTest.Forms.')
     . ([scriptblock]::Create($body))
@@ -89,6 +89,7 @@ function ResetFixture {
     $script:steady = $null; $script:steadyRecheckSeconds = 30
     $script:desktopUrls = @{}; $script:documentUrls = @{}; $script:documentUrlReads = 0
     $script:desktopButtons = @()
+    $script:styledMarkers = @{}
     $script:fixedFingerprint = $false; $script:appWindowVisible = $true
     $script:getProcessCalls = 0; $script:processTableCalls = 0; $script:rootScans = 0
     $script:app = [pscustomobject]@{
@@ -236,9 +237,15 @@ function FindControl {
 function InvokeFixtureCommand {
     $path = $script:commandPath
     $command = $script:typed[$path]
-    if ($command -match "^window\.__thglCleanLayoutDocument='([a-f0-9]+)';console\.info\('(THGL_ARM_[a-f0-9]+)'\)$") {
+    if ($command -match ("^window\.__thglCleanLayoutDocument='([a-f0-9]+)';console\.info\(document\.readyState==='complete'&&" +
+        "getComputedStyle\(document\.documentElement\)\.getPropertyValue\('--thgl-clean-layout'\)\.trim\(\)==='(\d+)'\?" +
+        "'(THGL_STYLED_[a-f0-9]+)':'(THGL_ARM_[a-f0-9]+)'\)$")) {
+        if ($Matches[2] -ne $script:cssFileMarker) { throw "Arm command checks marker $($Matches[2]), CSS file has $($script:cssFileMarker)" }
         $script:documentTokens[$path] = $Matches[1]
-        $script:outputs[$path] = @($(if ($script:echoOnly) { "'" + $Matches[2] + "'" } else { $Matches[2] }))
+        # Inert browser simulation: the current document reports styled only when complete and current.
+        $styledNow = $script:documentComplete -and $script:styledMarkers[$path] -eq $Matches[2]
+        $answer = if ($styledNow) { $Matches[3] } else { $Matches[4] }
+        $script:outputs[$path] = @($(if ($script:echoOnly) { "'" + $answer + "'" } else { $answer }))
     } elseif ($command -eq 'location.reload()') {
         $script:reloadCounts[$path] = 1 + $script:reloadCounts[$path]
         if ($script:reloadCompletes) { $script:documentTokens.Remove($path); $script:outputs.Remove($path) }
@@ -247,7 +254,7 @@ function InvokeFixtureCommand {
         # Inert browser simulation: production command must contain every proof guard.
         if ($command -notmatch "document\.readyState==='complete'" -or
             $command -notmatch "window\.__thglCleanLayoutDocument!==('[a-f0-9]+')" -or
-            $command -notmatch "getPropertyValue\('--thgl-clean-layout'\)\.trim\(\)==='2'") { throw 'Missing current-CSS/new-document proof guard' }
+            $command -notmatch ("getPropertyValue\('--thgl-clean-layout'\)\.trim\(\)==='" + $script:cssFileMarker + "'")) { throw 'Missing current-CSS/new-document proof guard' }
         $newDocument = $script:documentComplete -and -not $script:documentTokens.ContainsKey($path)
         if ($script:cssLoaded -and $newDocument) {
             $script:outputs[$path] = @($(if ($script:echoOnly) { "'" + $token + "'" } else { $token }))
@@ -257,6 +264,8 @@ function InvokeFixtureCommand {
         }
     } else { throw "Unexpected fixture Console command: $command" }
 }
+# The readiness marker in the shipped CSS and the value the watchdog requires must be the same version.
+$cssFileMarker = if ((Get-Content -LiteralPath (Join-Path $repository 'clean-layout.css') -Raw) -match '--thgl-clean-layout:\s*(\d+)\s*;') { $Matches[1] } else { throw 'CSS marker missing' }
 [THGLTest.Forms.SendKeys]::OnSend = { InvokeFixtureCommand }
 $rootElement = [pscustomobject]@{}
 $rootElement | Add-Member ScriptMethod FindAll {param($scope,$condition); $script:rootScans++; return $script:windows.ToArray()}
@@ -765,6 +774,50 @@ $windows.Add((NewWindow 'overlay' 222 'THGL Overlay'))
 Tick
 Assert (@($refreshStates.Keys | Where-Object { $_ -like 'apps/*' -and $_ -notlike 'apps/*/overlay' }).Count -eq 0) 'Multiple desktop windows guessed a game'
 Assert ($refreshStates['apps/aion2/overlay'].Ready -and $refreshStates['dashboard'].Ready) 'Desktop ambiguity blocked other views'
+
+# 14. A view whose current page already has this CSS version is confirmed without a reload.
+Assert ((CssMarker) -eq $cssFileMarker) "Watchdog marker $(CssMarker) differs from clean-layout.css marker $cssFileMarker"
+Assert ([int]$cssFileMarker -ge 3) 'CSS marker was not bumped after the desktop rule was added'
+ResetFixture
+$ready['dashboard'] = $true
+$styledMarkers['dashboard'] = $cssFileMarker
+Tick
+Assert ($refreshStates['dashboard'].Ready -and $refreshStates['dashboard'].CssConfirmed) 'Styled view was not confirmed'
+Assert (-not $reloadCounts['dashboard'] -and $closeCount -eq 1) 'Styled view was reloaded or DevTools left open'
+Assert (@($messages | Where-Object { $_ -eq 'CSS already active; closed DevTools dashboard' }).Count -eq 1) 'Styled skip was not logged'
+Tick
+Assert (-not $reloadCounts['dashboard'] -and $closeCount -eq 1) 'Confirmed styled view was reopened'
+# A page carrying an older CSS version (rules changed since it loaded) is reloaded.
+ResetFixture
+$ready['dashboard'] = $true
+$styledMarkers['dashboard'] = [string]([int]$cssFileMarker - 1)
+Tick
+Assert ($reloadCounts['dashboard'] -eq 1 -and $refreshStates['dashboard'].Ready) 'Stale CSS version was accepted without reload'
+# A page that has not finished loading is never reported styled.
+ResetFixture
+$ready['dashboard'] = $true
+$styledMarkers['dashboard'] = $cssFileMarker
+$documentComplete = $false
+Tick
+Assert (-not $refreshStates['dashboard'].Ready -and $closeCount -eq 0) 'Loading page was accepted as styled'
+# A quoted command echo cannot prove styling.
+ResetFixture
+$ready['dashboard'] = $true
+$styledMarkers['dashboard'] = $cssFileMarker
+$echoOnly = $true
+Tick
+Assert (-not $refreshStates['dashboard'].Ready -and $closeCount -eq 0 -and -not $reloadCounts['dashboard']) 'Echoed styled token was accepted'
+# Recreated desktop window keeps its page: no reload; unstyled overlay still reloads.
+ResetFixture
+$ready['dashboard'] = $true
+$desktopButtons = @('wuthering-waves')
+$overlayButtons = @('wuthering-waves (overlay)')
+$styledMarkers['apps/wuthering-waves'] = $cssFileMarker
+$windows.Add((NewDesktop 'https://app.th.gl/apps/wuthering-waves'))
+$windows.Add((NewWindow 'overlay' 222 'THGL Overlay'))
+Tick
+Assert ($refreshStates['apps/wuthering-waves'].Ready -and -not $reloadCounts['apps/wuthering-waves']) 'Styled desktop view was reloaded'
+Assert ($refreshStates['apps/wuthering-waves/overlay'].Ready -and $reloadCounts['apps/wuthering-waves/overlay'] -eq 1) 'Unstyled overlay was not reloaded'
 
 # 7. Distinct errors cannot grow the retry log dictionary without bound.
 ResetFixture

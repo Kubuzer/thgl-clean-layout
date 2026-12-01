@@ -297,6 +297,21 @@ function SendConsoleCommand($dev, [string]$command, $reloadState = $null) {
     if ($reloadState) { $reloadState.ReloadRequested = $true }
     [System.Windows.Forms.SendKeys]::SendWait('{ENTER}')
 }
+function CssMarker {
+    # Must equal --thgl-clean-layout in clean-layout.css; bump both whenever the rules change,
+    # so a page still carrying older rules is reloaded instead of accepted.
+    return '3'
+}
+function WaitConsoleEither($dev, [string]$first, [string]$second) {
+    for ($i = 0; $i -lt 25; $i++) {
+        # Exact output text differs from the Console's quoted command echo.
+        foreach ($token in @($first, $second)) {
+            if (FindControl $dev $token ([System.Windows.Automation.ControlType]::Text)) { return $token }
+        }
+        Start-Sleep -Milliseconds 300
+    }
+    throw 'Console confirmation not received; DevTools left open'
+}
 function WaitConsoleText($dev, [string]$token, [string]$missToken = $null) {
     for ($i = 0; $i -lt 25; $i++) {
         # Exact output text differs from the Console's quoted command echo.
@@ -336,22 +351,32 @@ function OpenAndRefresh([string]$buttonName, [string]$path, $main, $state) {
     $closed = $false
     try {
         $windowPattern.SetWindowVisualState([System.Windows.Automation.WindowVisualState]::Normal)
+        $marker = "getComputedStyle(document.documentElement).getPropertyValue('--thgl-clean-layout').trim()==='" + (CssMarker) + "'"
+        $alreadyStyled = $false
         if (-not $state.ReloadRequested) {
             $state.DocumentToken = [Guid]::NewGuid().ToString('N')
             $armed = 'THGL_ARM_' + $state.DocumentToken
-            SendConsoleCommand $dev ("window.__thglCleanLayoutDocument='" + $state.DocumentToken + "';console.info('" + $armed + "')")
-            WaitConsoleText $dev $armed
-            SendConsoleCommand $dev 'location.reload()' $state
-            Log "Reload requested $path"
+            $styled = 'THGL_STYLED_' + $state.DocumentToken
+            # One command arms the reload proof and reports whether this page already has the current CSS.
+            SendConsoleCommand $dev ("window.__thglCleanLayoutDocument='" + $state.DocumentToken + "';console.info(document.readyState==='complete'&&" +
+                $marker + "?'" + $styled + "':'" + $armed + "')")
+            if ((WaitConsoleEither $dev $styled $armed) -eq $styled) {
+                $alreadyStyled = $true
+            } else {
+                SendConsoleCommand $dev 'location.reload()' $state
+                Log "Reload requested $path"
+            }
         }
-        $ack = 'THGL_CSS_' + [Guid]::NewGuid().ToString('N')
-        $miss = 'THGL_NOCSS_' + [Guid]::NewGuid().ToString('N')
-        # The miss token is only emitted for a complete new document, so slow loads stay generic.
-        $probe = "(()=>{let n=0;const t=setInterval(()=>{const ready=document.readyState==='complete'&&window.__thglCleanLayoutDocument!=='" +
-            $state.DocumentToken + "';if(ready&&getComputedStyle(document.documentElement).getPropertyValue('--thgl-clean-layout').trim()==='2'){clearInterval(t);console.info('" +
-            $ack + "');}else if(++n>=50){clearInterval(t);if(ready)console.info('" + $miss + "');}},100);})()"
-        SendConsoleCommand $dev $probe
-        WaitConsoleText $dev $ack $miss
+        if (-not $alreadyStyled) {
+            $ack = 'THGL_CSS_' + [Guid]::NewGuid().ToString('N')
+            $miss = 'THGL_NOCSS_' + [Guid]::NewGuid().ToString('N')
+            # The miss token is only emitted for a complete new document, so slow loads stay generic.
+            $probe = "(()=>{let n=0;const t=setInterval(()=>{const ready=document.readyState==='complete'&&window.__thglCleanLayoutDocument!=='" +
+                $state.DocumentToken + "';if(ready&&" + $marker + "){clearInterval(t);console.info('" +
+                $ack + "');}else if(++n>=50){clearInterval(t);if(ready)console.info('" + $miss + "');}},100);})()"
+            SendConsoleCommand $dev $probe
+            WaitConsoleText $dev $ack $miss
+        }
         $state.CssConfirmed = $true
         $windowPattern.Close()
         for ($i = 0; $i -lt 20; $i++) {
@@ -360,7 +385,8 @@ function OpenAndRefresh([string]$buttonName, [string]$path, $main, $state) {
             Start-Sleep -Milliseconds 100
         }
         if (-not $closed) { throw 'DevTools did not close' }
-        Log "CSS confirmed; closed DevTools $path"
+        if ($alreadyStyled) { Log "CSS already active; closed DevTools $path" }
+        else { Log "CSS confirmed; closed DevTools $path" }
     } finally {
         if (-not $closed) {
             try { $windowPattern.SetWindowVisualState([System.Windows.Automation.WindowVisualState]::Minimized) }
