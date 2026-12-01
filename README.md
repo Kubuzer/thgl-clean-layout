@@ -70,7 +70,7 @@ Updating keeps your Overrides folder. The installer refuses to overwrite files y
 
 ## Notes
 
-- Background cost: ~0.07% of one CPU core and ~3 MB RAM while idle; ~0.2% while TH.GL runs.
+- Background cost: ~0.07% of one CPU core and ~3 MB RAM while idle; ~0.5% while TH.GL runs.
 - Tested by hand on Windows 11 with Loftia; other games are covered by automated tests only.
 - Unofficial; not affiliated with TH.GL.
 
