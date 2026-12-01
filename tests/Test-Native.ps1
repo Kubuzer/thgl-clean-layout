@@ -59,6 +59,9 @@ if ($visible.Count) {
     Assert ($first -like ('*' + [string]$owner.MainWindowHandle.ToInt64() + ':' + $owner.Id + ':*')) 'Fingerprint missed a visible main window'
     Assert ($first -ceq (WindowFingerprint @($owner.Id))) 'Fingerprint is not stable for unchanged windows'
     Assert ([ThglNative]::HasVisibleWindowTitled($owner.MainWindowTitle)) 'Visible title was not found'
+    Assert ([ThglForeground]::IsWindow($owner.MainWindowHandle) -and -not [ThglForeground]::IsWindow([IntPtr]::Zero)) 'IsWindow is wrong'
+    Assert ([ThglForeground]::WindowProcessId($owner.MainWindowHandle) -eq $owner.Id) 'Window owner process is wrong'
+    Assert ([ThglForeground]::WindowProcessId([IntPtr]::Zero) -eq 0) 'Missing window reported an owner'
 } else { Write-Warning 'No visible windows in this session; window probes partly skipped.' }
 Assert (-not [ThglNative]::HasVisibleWindowTitled('THGL-' + [Guid]::NewGuid())) 'Random title matched'
 
@@ -79,6 +82,13 @@ try {
     [void][ThglTestWindow]::ShowWindow($form.Handle, 4)
     if ([ThglTestWindow]::IsWindowVisible($form.Handle)) {
         Assert ((WindowFingerprint @(2147483000)) -like ('*' + $form.Handle.ToInt64() + ':*:THGL Overlay*')) 'Overlay caption from an unknown process was ignored'
+        # Minimize without activation really minimizes (and never takes the foreground).
+        $foregroundBefore = [ThglForeground]::GetForegroundWindow()
+        Assert (-not [ThglForeground]::IsIconic($form.Handle)) 'Shown test window reported minimized'
+        [ThglForeground]::Minimize($form.Handle)
+        Assert ([ThglForeground]::IsIconic($form.Handle)) 'Minimize did not minimize the window'
+        Assert ([ThglForeground]::GetForegroundWindow() -eq $foregroundBefore) 'Minimize changed the foreground window'
+        [void][ThglTestWindow]::ShowWindow($form.Handle, 4)
         $form.Text = 'Unrelated tool window'
         Assert (-not ((WindowFingerprint @(2147483000)) -like ('*' + $form.Handle.ToInt64() + ':*'))) 'Unrelated caption from an unknown process was included'
     } else { Write-Warning 'Test window could not be shown; caption probe skipped.' }

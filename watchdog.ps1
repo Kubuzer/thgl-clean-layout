@@ -15,6 +15,18 @@ using System.Text;
 public static class ThglForeground {
     [DllImport("user32.dll")] public static extern bool SetForegroundWindow(IntPtr h);
     [DllImport("user32.dll")] public static extern IntPtr GetForegroundWindow();
+    [DllImport("user32.dll")] public static extern bool IsWindow(IntPtr h);
+    [DllImport("user32.dll")] public static extern bool IsIconic(IntPtr h);
+    [DllImport("user32.dll")] static extern bool ShowWindow(IntPtr h, int command);
+    [DllImport("user32.dll")] static extern uint GetWindowThreadProcessId(IntPtr h, out uint processId);
+    public static int WindowProcessId(IntPtr h) { uint id; return GetWindowThreadProcessId(h, out id) != 0 ? (int)id : 0; }
+    // SW_SHOWMINNOACTIVE: minimize without activating any window.
+    public static void Minimize(IntPtr h) { ShowWindow(h, 7); }
+    public static bool TrySetForegroundWindow(IntPtr h) {
+        SetForegroundWindow(h);
+        System.Threading.Thread.Sleep(50);
+        return GetForegroundWindow() == h;
+    }
 }
 // Cheap native probes: no WMI service and no UI Automation in the steady-state loop.
 public static class ThglNative {
@@ -125,6 +137,7 @@ $appProcessIds = @{}
 $appIdentity = $null
 $overlayState = $null
 $desktopUrls = @{}
+$attachContext = $null
 $logStream = $null
 $uiLoaded = $false
 # After everything is confirmed, only a native window/exit check runs until something changes.
@@ -245,7 +258,40 @@ function FindDevTools([string]$path) {
     }
     return $null
 }
+function RememberWindows($main) {
+    # Before the first window change in a tick: what was in front, and whether the user was working in the dashboard.
+    # Other TH.GL windows (the in-game overlay, the desktop map) are usually in front and do not count.
+    if ($script:attachContext) { return }
+    $foreground = [ThglForeground]::GetForegroundWindow()
+    $mainHandle = [IntPtr][long]$main.Current.NativeWindowHandle
+    $script:attachContext = @{Foreground=$foreground; MainHandle=$mainHandle
+        ThglActive=($foreground -ne [IntPtr]::Zero -and $foreground -eq $mainHandle)}
+}
+function RestoreAfterAttach {
+    # Hide the dashboard unless the user was working in TH.GL, and return focus to the previous window,
+    # but never take focus from an app the user switched to meanwhile. The outcome is logged once.
+    $context = $script:attachContext
+    $script:attachContext = $null
+    if (-not $context) { return }
+    try {
+        $outcome = @()
+        if (-not $context.ThglActive) {
+            [ThglForeground]::Minimize($context.MainHandle)
+            $outcome += $(if ([ThglForeground]::IsIconic($context.MainHandle)) { 'dashboard hidden' } else { 'dashboard could not be hidden' })
+        }
+        $previous = $context.Foreground
+        $now = [ThglForeground]::GetForegroundWindow()
+        if ($previous -ne [IntPtr]::Zero -and $now -ne $previous -and [ThglForeground]::IsWindow($previous)) {
+            $nowOwner = [ThglForeground]::WindowProcessId($now)
+            if ($nowOwner -eq 0 -or $appProcessIds.ContainsKey($nowOwner)) {
+                $outcome += $(if ([ThglForeground]::TrySetForegroundWindow($previous)) { 'focus returned' } else { 'focus could not be returned' })
+            } else { $outcome += 'focus kept on another app' }
+        }
+        if ($outcome.Count) { Log ('After attach: ' + ($outcome -join '; ')) }
+    } catch { Log "Could not restore windows after attach: $($_.Exception.Message)" }
+}
 function ShowDeveloperTools($main) {
+    RememberWindows $main
     $main.GetCurrentPattern([System.Windows.Automation.WindowPattern]::Pattern).SetWindowVisualState(
         [System.Windows.Automation.WindowVisualState]::Normal)
     $developer = FindControl $main 'Developer Tools' ([System.Windows.Automation.ControlType]::Button)
@@ -302,28 +348,18 @@ function CssMarker {
     # so a page still carrying older rules is reloaded instead of accepted.
     return '3'
 }
-function WaitConsoleEither($dev, [string]$first, [string]$second) {
+function WaitConsoleAny($dev, [string[]]$tokens) {
+    # Returns the first token printed as Console output (its exact text differs from the quoted command echo).
     for ($i = 0; $i -lt 25; $i++) {
-        # Exact output text differs from the Console's quoted command echo.
-        foreach ($token in @($first, $second)) {
+        foreach ($token in $tokens) {
             if (FindControl $dev $token ([System.Windows.Automation.ControlType]::Text)) { return $token }
         }
         Start-Sleep -Milliseconds 300
     }
     throw 'Console confirmation not received; DevTools left open'
 }
-function WaitConsoleText($dev, [string]$token, [string]$missToken = $null) {
-    for ($i = 0; $i -lt 25; $i++) {
-        # Exact output text differs from the Console's quoted command echo.
-        if (FindControl $dev $token ([System.Windows.Automation.ControlType]::Text)) { return }
-        if ($missToken -and (FindControl $dev $missToken ([System.Windows.Automation.ControlType]::Text))) {
-            throw 'Override CSS not active after reload; check Sources > Overrides folder access, or rerun install.ps1 if TH.GL changed its stylesheet URL'
-        }
-        Start-Sleep -Milliseconds 300
-    }
-    throw 'Console confirmation not received; DevTools left open'
-}
 function OpenAndRefresh([string]$buttonName, [string]$path, $main, $state) {
+    RememberWindows $main
     # A previous attempt may have opened DevTools before its Console was ready.
     $dev = FindDevTools $path
     if (-not $dev) {
@@ -360,7 +396,7 @@ function OpenAndRefresh([string]$buttonName, [string]$path, $main, $state) {
             # One command arms the reload proof and reports whether this page already has the current CSS.
             SendConsoleCommand $dev ("window.__thglCleanLayoutDocument='" + $state.DocumentToken + "';console.info(document.readyState==='complete'&&" +
                 $marker + "?'" + $styled + "':'" + $armed + "')")
-            if ((WaitConsoleEither $dev $styled $armed) -eq $styled) {
+            if ((WaitConsoleAny $dev @($styled, $armed)) -eq $styled) {
                 $alreadyStyled = $true
             } else {
                 SendConsoleCommand $dev 'location.reload()' $state
@@ -370,12 +406,23 @@ function OpenAndRefresh([string]$buttonName, [string]$path, $main, $state) {
         if (-not $alreadyStyled) {
             $ack = 'THGL_CSS_' + [Guid]::NewGuid().ToString('N')
             $miss = 'THGL_NOCSS_' + [Guid]::NewGuid().ToString('N')
-            # The miss token is only emitted for a complete new document, so slow loads stay generic.
-            $probe = "(()=>{let n=0;const t=setInterval(()=>{const ready=document.readyState==='complete'&&window.__thglCleanLayoutDocument!=='" +
-                $state.DocumentToken + "';if(ready&&" + $marker + "){clearInterval(t);console.info('" +
-                $ack + "');}else if(++n>=50){clearInterval(t);if(ready)console.info('" + $miss + "');}},100);})()"
+            $stale = 'THGL_OLD_' + [Guid]::NewGuid().ToString('N')
+            # After 5 s: a complete new page without the marker reports a miss; the armed (old) page
+            # still being loaded proves the reload never happened. A slow new page stays silent.
+            # The deadline is wall-clock time: background windows throttle timers.
+            $probe = "(()=>{const end=Date.now()+5000;const t=setInterval(()=>{const old=window.__thglCleanLayoutDocument==='" + $state.DocumentToken +
+                "';const ready=document.readyState==='complete'&&!old;if(ready&&" + $marker + "){clearInterval(t);console.info('" +
+                $ack + "');}else if(Date.now()>=end){clearInterval(t);if(ready)console.info('" + $miss + "');else if(old)console.info('" + $stale + "');}},100);})()"
             SendConsoleCommand $dev $probe
-            WaitConsoleText $dev $ack $miss
+            $result = WaitConsoleAny $dev @($ack, $miss, $stale)
+            if ($result -eq $miss) {
+                throw 'Override CSS not active after reload; check Sources > Overrides folder access, or rerun install.ps1 if TH.GL changed its stylesheet URL'
+            }
+            if ($result -eq $stale) {
+                # Proven: the old document is still loaded. Re-arm and send the reload again next attempt.
+                $state.ReloadRequested = $false
+                throw 'Page did not reload; the reload will be sent again'
+            }
         }
         $state.CssConfirmed = $true
         $windowPattern.Close()
@@ -509,6 +556,9 @@ function EnsureDesktop($windows, $app, $main) {
     return [bool](-not $pending -and $state -and $state.Ready -and $state.CssConfirmed -and $state.ViewHandle -eq $desktops[0].Handle)
 }
 function Tick {
+    try { TickCore } finally { RestoreAfterAttach }
+}
+function TickCore {
     if ($steady -and (Get-Date) -lt $steady.Until) {
         $alive = $false
         try { $alive = -not $steady.App.HasExited } catch { }
