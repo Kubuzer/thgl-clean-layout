@@ -124,6 +124,7 @@ $refreshStates = @{}
 $appProcessIds = @{}
 $appIdentity = $null
 $overlayState = $null
+$desktopUrls = @{}
 $logStream = $null
 $uiLoaded = $false
 # After everything is confirmed, only a native window/exit check runs until something changes.
@@ -403,6 +404,84 @@ function MarkSteady($app) {
     $script:steady = @{App=$app; ProcessIds=$ids; Fingerprint=(WindowFingerprint $ids)
         Until=(Get-Date).AddSeconds($steadyRecheckSeconds)}
 }
+function EnsureOverlay($overlays, $main) {
+    # Returns $true when no overlay is shown or the shown overlay is confirmed.
+    if ($overlays.Count -eq 0) { return $true }
+    if ($overlays.Count -ne 1) { LogRetry 'Multiple overlay windows; game ownership is ambiguous'; return $false }
+    $handle = $overlays[0].Current.NativeWindowHandle
+    if (-not $overlayState -or $overlayState.Handle -ne $handle) {
+        $script:overlayState = @{Handle=$handle; Button=$null; NextAttempt=[DateTime]::MinValue}
+    }
+    $buttons = @(GetOverlayButtons $main)
+    if ($buttons.Count -eq 0) {
+        $state = if ($overlayState.Button) { $refreshStates[$overlayState.Button.Path] } else { $null }
+        if ($state -and $state.ViewHandle -eq $handle -and $state.Ready) {
+            EnsureView $overlayState.Button.Name $overlayState.Button.Path $main $handle
+            return (OverlayDone $handle)
+        }
+        if ($state -and (Get-Date) -lt $state.NextAttempt) { return $false }
+        if ((Get-Date) -lt $overlayState.NextAttempt) { return $false }
+        $overlayState.NextAttempt = (Get-Date).AddSeconds(7)
+        ShowDeveloperTools $main
+        $buttons = @(GetOverlayButtons $main)
+    }
+    if ($buttons.Count -ne 1) { LogRetry 'Expected one active game overlay button; no game was guessed'; return $false }
+    if (-not $overlayState.Button -or $overlayState.Button.Path -ne $buttons[0].Path) {
+        # One active overlay: changing games must not reuse a previous game's proof.
+        foreach ($key in @($refreshStates.Keys)) {
+            if ($key -like 'apps/*/overlay') { $refreshStates.Remove($key) }
+        }
+        $overlayState.Button = $buttons[0]
+    }
+    EnsureView $buttons[0].Name $buttons[0].Path $main $handle
+    return (OverlayDone $handle)
+}
+function GetDocumentUrl($window) {
+    # Chromium exposes the page URL as the Document element's value; reading it is passive.
+    $condition = New-Object System.Windows.Automation.PropertyCondition(
+        [System.Windows.Automation.AutomationElement]::ControlTypeProperty, [System.Windows.Automation.ControlType]::Document)
+    $document = $window.FindFirst([System.Windows.Automation.TreeScope]::Descendants, $condition)
+    if (-not $document) { return $null }
+    try { return [string]$document.GetCurrentPattern([System.Windows.Automation.ValuePattern]::Pattern).Current.Value }
+    catch { return $null }
+}
+function DesktopRoute([string]$url) {
+    # Desktop mode loads https://app.th.gl/apps/<game>; overlays add /overlay and are excluded.
+    if ($url -cmatch '^https://app\.th\.gl/apps/([a-z0-9]+(?:-[a-z0-9]+)*)/?(?:[?#].*)?$' -and $Matches[1].Length -le 64) {
+        return $Matches[1]
+    }
+    return ''
+}
+function EnsureDesktop($windows, $app, $main) {
+    # Returns $true when no desktop map window exists or it is confirmed.
+    $pending = $false
+    $desktops = @()
+    $seen = @{}
+    foreach ($window in @($windows | Where-Object {
+        $_.Current.ProcessId -eq $app.Id -and $_.Current.ClassName -eq 'THGLAppWindowClass' })) {
+        $handle = [long]$window.Current.NativeWindowHandle
+        $key = [string]$handle + ':' + $window.Current.Name
+        $seen[$key] = $true
+        if (-not $desktopUrls.ContainsKey($key)) {
+            $url = GetDocumentUrl $window
+            # An unreadable URL (page still loading) is retried rather than cached.
+            if ([string]::IsNullOrEmpty($url)) { $pending = $true; continue }
+            $desktopUrls[$key] = DesktopRoute $url
+        }
+        if ($desktopUrls[$key]) { $desktops += [pscustomobject]@{Handle=$handle; Slug=$desktopUrls[$key]} }
+    }
+    foreach ($key in @($desktopUrls.Keys)) { if (-not $seen.ContainsKey($key)) { $desktopUrls.Remove($key) } }
+    if ($desktops.Count -gt 1) { LogRetry 'Multiple desktop map windows; game ownership is ambiguous'; return $false }
+    if ($desktops.Count -eq 0) { return -not $pending }
+    $path = 'apps/' + $desktops[0].Slug
+    # One active desktop view: a game switch must not reuse a previous game's proof.
+    foreach ($key in @($refreshStates.Keys)) {
+        if ($key -like 'apps/*' -and $key -notlike 'apps/*/*' -and $key -ne $path) { $refreshStates.Remove($key) }
+    }
+    EnsureView $desktops[0].Slug $path $main $desktops[0].Handle
+    $state = $refreshStates[$path]
+    return [bool](-not $pending -and $state -and $state.Ready -and $state.CssConfirmed -and $state.ViewHandle -eq $desktops[0].Handle)
+}
 function Tick {
     if ($steady -and (Get-Date) -lt $steady.Until) {
         $alive = $false
@@ -422,6 +501,7 @@ function Tick {
         $script:appIdentity = $null
         $script:appProcessIds = @{}
         $script:overlayState = $null
+        $script:desktopUrls = @{}
         return
     }
     $identity = [string]$app.Id + ':' + $app.StartTime.Ticks
@@ -429,6 +509,7 @@ function Tick {
         $script:refreshStates = @{}
         $script:appIdentity = $identity
         $script:overlayState = $null
+        $script:desktopUrls = @{}
     }
     $script:appProcessIds = GetAppProcessIds $app
 
@@ -440,39 +521,10 @@ function Tick {
     if ($main.Count -eq 0) { MarkSteady $app; return }
     if ($main.Count -ne 1) { return }
     EnsureView 'dashboard' 'dashboard' $main[0] $main[0].Current.NativeWindowHandle
-    if ($overlays.Count -eq 0) {
-        if (DashboardDone) { MarkSteady $app }
-        return
-    }
-    if ($overlays.Count -ne 1) { LogRetry 'Multiple overlay windows; game ownership is ambiguous'; return }
-    $handle = $overlays[0].Current.NativeWindowHandle
-    if (-not $overlayState -or $overlayState.Handle -ne $handle) {
-        $script:overlayState = @{Handle=$handle; Button=$null; NextAttempt=[DateTime]::MinValue}
-    }
-    $buttons = @(GetOverlayButtons $main[0])
-    if ($buttons.Count -eq 0) {
-        $state = if ($overlayState.Button) { $refreshStates[$overlayState.Button.Path] } else { $null }
-        if ($state -and $state.ViewHandle -eq $handle -and $state.Ready) {
-            EnsureView $overlayState.Button.Name $overlayState.Button.Path $main[0] $handle
-            if ((DashboardDone) -and (OverlayDone $handle)) { MarkSteady $app }
-            return
-        }
-        if ($state -and (Get-Date) -lt $state.NextAttempt) { return }
-        if ((Get-Date) -lt $overlayState.NextAttempt) { return }
-        $overlayState.NextAttempt = (Get-Date).AddSeconds(7)
-        ShowDeveloperTools $main[0]
-        $buttons = @(GetOverlayButtons $main[0])
-    }
-    if ($buttons.Count -ne 1) { LogRetry 'Expected one active game overlay button; no game was guessed'; return }
-    if (-not $overlayState.Button -or $overlayState.Button.Path -ne $buttons[0].Path) {
-        # One active overlay: changing games must not reuse a previous game's proof.
-        foreach ($key in @($refreshStates.Keys)) {
-            if ($key -like 'apps/*/overlay') { $refreshStates.Remove($key) }
-        }
-        $overlayState.Button = $buttons[0]
-    }
-    EnsureView $buttons[0].Name $buttons[0].Path $main[0] $handle
-    if ((DashboardDone) -and (OverlayDone $handle)) { MarkSteady $app }
+    # Each view is handled independently: one failing view never blocks another.
+    $desktopDone = EnsureDesktop $windows $app $main[0]
+    $overlayDone = EnsureOverlay $overlays $main[0]
+    if ((DashboardDone) -and $desktopDone -and $overlayDone) { MarkSteady $app }
 }
 function WaitForNextTick {
     # Steady and idle waits poll natively once per second; active work keeps the 2-second loop.

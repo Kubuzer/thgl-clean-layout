@@ -46,8 +46,12 @@ Assert ($actual.ContainsKey($PID)) 'Descendant closure missed this shell'
 Assert (@($expected.Keys | Where-Object { $native.ContainsKey($_) -and -not $actual.ContainsKey($_) }).Count -eq 0) 'Descendant closure differs from WMI'
 
 # 3. Window fingerprint: deterministic, owner-filtered, and empty for no owners.
-Assert ((WindowFingerprint @()) -eq '') 'Fingerprint without owners was not empty'
-Assert ((WindowFingerprint @(2147483000)) -eq '') 'Fingerprint matched a nonexistent process'
+# Without owners only TH.GL view captions may appear (TH.GL itself may be running on this machine).
+$thglCaption = '^\d+:\d+:(The Hidden Gaming Lair|THGL Overlay|.* Interactive Map - The Hidden Gaming Lair.*|DevTools - app\.th\.gl/.*)$'
+foreach ($owners in @(@(), @(2147483000))) {
+    $lines = @((WindowFingerprint $owners).Split("`n") | Where-Object { $_ })
+    Assert (@($lines | Where-Object { $_ -notmatch $thglCaption }).Count -eq 0) "Fingerprint included an unrelated window: $($lines -join ' | ')"
+}
 $visible = @(Get-Process | Where-Object { $_.MainWindowHandle -ne [IntPtr]::Zero -and $_.MainWindowTitle })
 if ($visible.Count) {
     $owner = $visible[0]
@@ -85,16 +89,17 @@ $me = [Diagnostics.Process]::GetCurrentProcess()
 $clock = [Diagnostics.Stopwatch]::StartNew()
 [ThglNative]::WaitWhileUnchanged($me, @($PID), 'fingerprint that cannot match', 50, 10000)
 Assert ($clock.ElapsedMilliseconds -ge 45 -and $clock.ElapsedMilliseconds -lt 2000) "Changed fingerprint did not end the wait promptly ($($clock.ElapsedMilliseconds) ms)"
+$baseline = WindowFingerprint @(2147483000)   # nonempty when TH.GL itself is running
 $clock.Restart()
-[ThglNative]::WaitWhileUnchanged($me, @(2147483000), '', 50, 400)
+[ThglNative]::WaitWhileUnchanged($me, @(2147483000), $baseline, 50, 400)
 Assert ($clock.ElapsedMilliseconds -ge 380 -and $clock.ElapsedMilliseconds -lt 3000) "Unchanged wait ignored its timeout ($($clock.ElapsedMilliseconds) ms)"
 $clock.Restart()
-[ThglNative]::WaitWhileUnchanged($me, @(2147483000), '', 50, 0)
+[ThglNative]::WaitWhileUnchanged($me, @(2147483000), $baseline, 50, 0)
 Assert ($clock.ElapsedMilliseconds -ge 45 -and $clock.ElapsedMilliseconds -lt 1000) 'Zero-timeout wait spun or blocked'
 $exited = Start-Process cmd.exe -ArgumentList '/c', 'exit 0' -WindowStyle Hidden -PassThru
 $exited.WaitForExit()
 $clock.Restart()
-[ThglNative]::WaitWhileUnchanged($exited, @(2147483000), '', 50, 10000)
+[ThglNative]::WaitWhileUnchanged($exited, @(2147483000), (WindowFingerprint @(2147483000)), 50, 10000)
 Assert ($clock.ElapsedMilliseconds -lt 2000) 'Exited application did not end the wait'
 $clock.Restart()
 Assert (-not [ThglNative]::WaitForVisibleWindow('THGL-' + [Guid]::NewGuid(), 50, 300)) 'Missing window reported present'

@@ -2,7 +2,7 @@
 
 # TH.GL Clean Layout
 
-Hides the ad panels in the TH.GL Companion dashboard and game overlay on Windows.
+Hides the ad panels in the TH.GL Companion dashboard, game overlay, and Desktop-mode map on Windows.
 
 [![Tests](https://github.com/Kubuzer/thgl-clean-layout/actions/workflows/tests.yml/badge.svg?branch=main)](https://github.com/Kubuzer/thgl-clean-layout/actions/workflows/tests.yml)
 
@@ -11,7 +11,7 @@ Hides the ad panels in the TH.GL Companion dashboard and game overlay on Windows
 > [!IMPORTANT]
 > Visual hiding only: ads may still load. TH.GL and game files are not modified.
 
-- Works for any game on TH.GL's shared overlay; one active overlay at a time.
+- Works for any game, in Overlay, Desktop (second screen), or Both mode; one game at a time.
 - Uses local CSS via DevTools Overrides. A background task applies it automatically.
 
 ## Requirements
