@@ -86,8 +86,12 @@ try {
         $foregroundBefore = [ThglForeground]::GetForegroundWindow()
         Assert (-not [ThglForeground]::IsIconic($form.Handle)) 'Shown test window reported minimized'
         [ThglForeground]::Minimize($form.Handle)
-        Assert ([ThglForeground]::IsIconic($form.Handle)) 'Minimize did not minimize the window'
+        Assert ([ThglForeground]::IsIconic($form.Handle) -and [ThglForeground]::IsPutAway($form.Handle)) 'Minimize did not minimize the window'
         Assert ([ThglForeground]::GetForegroundWindow() -eq $foregroundBefore) 'Minimize changed the foreground window'
+        [void][ThglTestWindow]::ShowWindow($form.Handle, 4)
+        Assert (-not [ThglForeground]::IsPutAway($form.Handle)) 'Shown window counted as put away'
+        [void][ThglTestWindow]::ShowWindow($form.Handle, 0)   # SW_HIDE, as a minimize-to-tray app would
+        Assert ([ThglForeground]::IsPutAway($form.Handle) -and -not [ThglForeground]::IsIconic($form.Handle)) 'Hidden window not counted as put away'
         [void][ThglTestWindow]::ShowWindow($form.Handle, 4)
         $form.Text = 'Unrelated tool window'
         Assert (-not ((WindowFingerprint @(2147483000)) -like ('*' + $form.Handle.ToInt64() + ':*'))) 'Unrelated caption from an unknown process was included'

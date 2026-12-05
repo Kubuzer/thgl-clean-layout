@@ -39,7 +39,7 @@ Hides the ad panels in the TH.GL Companion dashboard, game overlay, and Desktop-
    Start-ScheduledTask -TaskName 'THGL Clean Layout' -TaskPath '\'
    ```
 
-DevTools opens briefly, reloads each view and closes. Done when the log shows:
+DevTools opens briefly, reloads each view and closes; TH.GL is then minimized and focus returns to your game. Done when the log shows:
 
 ```text
 CSS confirmed; closed DevTools dashboard

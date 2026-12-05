@@ -17,15 +17,23 @@ public static class ThglForeground {
     [DllImport("user32.dll")] public static extern IntPtr GetForegroundWindow();
     [DllImport("user32.dll")] public static extern bool IsWindow(IntPtr h);
     [DllImport("user32.dll")] public static extern bool IsIconic(IntPtr h);
+    [DllImport("user32.dll")] static extern bool IsWindowVisible(IntPtr h);
+    // Minimized to the taskbar, or hidden to the tray when TH.GL is set to do that on minimize.
+    public static bool IsPutAway(IntPtr h) { return IsIconic(h) || !IsWindowVisible(h); }
     [DllImport("user32.dll")] static extern bool ShowWindow(IntPtr h, int command);
     [DllImport("user32.dll")] static extern uint GetWindowThreadProcessId(IntPtr h, out uint processId);
     public static int WindowProcessId(IntPtr h) { uint id; return GetWindowThreadProcessId(h, out id) != 0 ? (int)id : 0; }
-    // SW_SHOWMINNOACTIVE: minimize without activating any window.
-    public static void Minimize(IntPtr h) { ShowWindow(h, 7); }
+    // SW_SHOWMINNOACTIVE leaves the foreground alone; a window that is itself in front uses SW_MINIMIZE,
+    // which hands activation to the next window instead of keeping a minimized window active.
+    public static void Minimize(IntPtr h) { ShowWindow(h, GetForegroundWindow() == h ? 6 : 7); }
+    // Activation is asynchronous (a busy fullscreen game may take a moment): poll for up to 500 ms.
     public static bool TrySetForegroundWindow(IntPtr h) {
         SetForegroundWindow(h);
-        System.Threading.Thread.Sleep(50);
-        return GetForegroundWindow() == h;
+        for (int i = 0; i < 10; i++) {
+            System.Threading.Thread.Sleep(50);
+            if (GetForegroundWindow() == h) { return true; }
+        }
+        return false;
     }
 }
 // Cheap native probes: no WMI service and no UI Automation in the steady-state loop.
@@ -259,27 +267,28 @@ function FindDevTools([string]$path) {
     return $null
 }
 function RememberWindows($main) {
-    # Before the first window change in a tick: what was in front, and whether the user was working in the dashboard.
-    # Other TH.GL windows (the in-game overlay, the desktop map) are usually in front and do not count.
+    # Before the first window change in a tick: which window was in front, so it can get focus back.
     if ($script:attachContext) { return }
-    $foreground = [ThglForeground]::GetForegroundWindow()
-    $mainHandle = [IntPtr][long]$main.Current.NativeWindowHandle
-    $script:attachContext = @{Foreground=$foreground; MainHandle=$mainHandle
-        ThglActive=($foreground -ne [IntPtr]::Zero -and $foreground -eq $mainHandle)}
+    $script:attachContext = @{Foreground=[ThglForeground]::GetForegroundWindow()
+        MainHandle=[IntPtr][long]$main.Current.NativeWindowHandle}
 }
 function RestoreAfterAttach {
-    # Hide the dashboard unless the user was working in TH.GL, and return focus to the previous window,
-    # but never take focus from an app the user switched to meanwhile. The outcome is logged once.
+    # Always put the dashboard back (attaching is what brought it up; TH.GL may also raise it while starting),
+    # and return focus to the previous window, but never take focus from an app the user switched to meanwhile.
+    # The outcome is logged once.
     $context = $script:attachContext
     $script:attachContext = $null
     if (-not $context) { return }
     try {
         $outcome = @()
-        if (-not $context.ThglActive) {
-            [ThglForeground]::Minimize($context.MainHandle)
-            $outcome += $(if ([ThglForeground]::IsIconic($context.MainHandle)) { 'dashboard hidden' } else { 'dashboard could not be hidden' })
+        # A dashboard closed or replaced meanwhile (TH.GL exited or restarted) is not ours to hide.
+        if ([ThglForeground]::IsWindow($context.MainHandle)) {
+            # Already put away (never restored this tick): leave it, so a tray-hidden window is not shown minimized.
+            if (-not [ThglForeground]::IsPutAway($context.MainHandle)) { [ThglForeground]::Minimize($context.MainHandle) }
+            $outcome += $(if ([ThglForeground]::IsPutAway($context.MainHandle)) { 'dashboard hidden' } else { 'dashboard could not be hidden' })
         }
         $previous = $context.Foreground
+        if ($previous -eq $context.MainHandle) { $previous = [IntPtr]::Zero }
         $now = [ThglForeground]::GetForegroundWindow()
         if ($previous -ne [IntPtr]::Zero -and $now -ne $previous -and [ThglForeground]::IsWindow($previous)) {
             $nowOwner = [ThglForeground]::WindowProcessId($now)
@@ -618,6 +627,11 @@ function WaitForNextTick {
 
 try {
     Log "Watchdog started (Once=$Once)"
+    if (-not ([Security.Principal.WindowsPrincipal][Security.Principal.WindowsIdentity]::GetCurrent()).IsInRole(
+        [Security.Principal.WindowsBuiltInRole]::Administrator)) {
+        # TH.GL starts elevated (THGLBridgeHost); Windows then blocks input and window changes from this process.
+        Log 'Warning: not running as Administrator; TH.GL runs elevated, so DevTools and windows cannot be controlled. Run install.ps1 as Administrator.'
+    }
     do {
         try { Tick } catch { LogRetry $_.Exception.Message }
         if (-not $Once) {

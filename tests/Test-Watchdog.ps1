@@ -49,9 +49,11 @@ public static class ThglForeground {
   public static IntPtr GetForegroundWindow() { return Foreground; }
   public static bool IsWindow(IntPtr h) { return h != IntPtr.Zero && Owners.ContainsKey(h.ToInt64()) && !Destroyed.Contains(h.ToInt64()); }
   public static System.Collections.Generic.HashSet<long> Iconic = new System.Collections.Generic.HashSet<long>();
-  public static int Minimizes; public static bool MinimizeWorks = true, FocusWorks = true;
+  public static System.Collections.Generic.HashSet<long> Tray = new System.Collections.Generic.HashSet<long>();
+  public static int Minimizes; public static bool MinimizeWorks = true, FocusWorks = true, MinimizeToTray = false;
   public static bool IsIconic(IntPtr h) { return Iconic.Contains(h.ToInt64()); }
-  public static void Minimize(IntPtr h) { Minimizes++; if (MinimizeWorks) { Iconic.Add(h.ToInt64()); } }
+  public static bool IsPutAway(IntPtr h) { return Iconic.Contains(h.ToInt64()) || Tray.Contains(h.ToInt64()); }
+  public static void Minimize(IntPtr h) { Minimizes++; if (MinimizeWorks) { (MinimizeToTray ? Tray : Iconic).Add(h.ToInt64()); } }
   public static bool TrySetForegroundWindow(IntPtr h) { if (FocusWorks) { Foreground = h; } return FocusWorks; }
   public static int WindowProcessId(IntPtr h) { int p; return Owners.TryGetValue(h.ToInt64(), out p) && !Destroyed.Contains(h.ToInt64()) ? p : 0; }
 }
@@ -102,6 +104,7 @@ function ResetFixture {
     $script:attachContext = $null; $script:mainMinimizes = 0
     [ThglForeground]::Owners.Clear(); [ThglForeground]::Destroyed.Clear(); [ThglForeground]::Foreground = [IntPtr]::Zero
     [ThglForeground]::Iconic.Clear(); [ThglForeground]::Minimizes = 0; [ThglForeground]::MinimizeWorks = $true; [ThglForeground]::FocusWorks = $true
+    [ThglForeground]::Tray.Clear(); [ThglForeground]::MinimizeToTray = $false
     $script:fixedFingerprint = $false; $script:appWindowVisible = $true
     $script:getProcessCalls = 0; $script:processTableCalls = 0; $script:rootScans = 0
     $script:app = [pscustomobject]@{
@@ -887,14 +890,13 @@ $game = NewGame
 [void][ThglForeground]::Destroyed.Add(9000)
 Tick
 Assert ([ThglForeground]::Foreground -ne $game) 'Destroyed window was targeted'
-# The user was working in the dashboard: it stays visible and in front.
+# The dashboard in front (raised by TH.GL itself, or used to switch modes) is still put back after attaching.
 ResetFixture
 $ready['dashboard'] = $true
 [ThglForeground]::Foreground = [IntPtr]$main.Snapshot.NativeWindowHandle
-$before = [ThglForeground]::Foreground
 Tick
-Assert (-not (MainHidden) -and [ThglForeground]::Minimizes -eq 0) 'Active dashboard was hidden'
-Assert ([ThglForeground]::Foreground -eq $before) 'Active dashboard lost focus'
+Assert ((MainHidden) -and [ThglForeground]::Minimizes -eq 1) 'Dashboard in front was left visible'
+Assert (@($messages | Where-Object { $_ -eq 'After attach: dashboard hidden' }).Count -eq 1) 'Hidden front dashboard not logged'
 # Another TH.GL window in front (the in-game overlay, the desktop map) is not "working in the dashboard": hide it.
 foreach ($caption in @('THGL Overlay', 'Overworld - Wuthering Waves Interactive Map - The Hidden Gaming Lair')) {
     ResetFixture
@@ -905,6 +907,30 @@ foreach ($caption in @('THGL Overlay', 'Overworld - Wuthering Waves Interactive 
     Tick
     Assert ((MainHidden) -and [ThglForeground]::Foreground -eq [IntPtr]$view.Snapshot.NativeWindowHandle) "Dashboard left visible with '$caption' in front"
 }
+# TH.GL closed or restarted during the attach: its old dashboard is not minimized, but the game gets focus back.
+ResetFixture
+$ready['dashboard'] = $true
+$game = NewGame
+[void][ThglForeground]::Destroyed.Add([long]$main.Snapshot.NativeWindowHandle)
+Tick
+Assert ([ThglForeground]::Minimizes -eq 0 -and [ThglForeground]::Foreground -eq $game) 'Closed dashboard was minimized or focus not returned'
+Assert (@($messages | Where-Object { $_ -eq 'After attach: focus returned' }).Count -eq 1) 'Closed dashboard outcome not logged as focus only'
+# TH.GL set to minimize to the tray: a dashboard that disappears counts as hidden.
+ResetFixture
+$ready['dashboard'] = $true
+$game = NewGame
+[ThglForeground]::MinimizeToTray = $true
+Tick
+Assert (@($messages | Where-Object { $_ -eq 'After attach: dashboard hidden; focus returned' }).Count -eq 1) 'Dashboard hidden to the tray was reported as a failure'
+# DevTools left open by an earlier attempt: the dashboard is never restored, so it is not minimized again.
+ResetFixture
+$ready['dashboard'] = $true
+[void][ThglForeground]::Iconic.Add([long]$main.Snapshot.NativeWindowHandle)
+$windows.Add((NewWindow 'dashboard'))
+$game = NewGame
+Tick
+Assert ($closeCount -eq 1 -and $mainRestores -eq 0) 'Fixture did not reuse the leftover DevTools'
+Assert ([ThglForeground]::Minimizes -eq 0 -and (MainHidden) -and [ThglForeground]::Foreground -eq $game) 'Put-away dashboard was minimized again'
 # A failed minimize or focus change is logged, not hidden.
 ResetFixture
 $ready['dashboard'] = $true
