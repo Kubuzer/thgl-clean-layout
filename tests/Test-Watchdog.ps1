@@ -43,8 +43,19 @@ public static class ThglNative {
 public static class ThglForeground {
   public static bool KeepFocus = true;
   public static IntPtr Foreground;
+  public static System.Collections.Generic.Dictionary<long, int> Owners = new System.Collections.Generic.Dictionary<long, int>();
+  public static System.Collections.Generic.HashSet<long> Destroyed = new System.Collections.Generic.HashSet<long>();
   public static bool SetForegroundWindow(IntPtr h) { Foreground = KeepFocus ? h : IntPtr.Zero; return true; }
   public static IntPtr GetForegroundWindow() { return Foreground; }
+  public static bool IsWindow(IntPtr h) { return h != IntPtr.Zero && Owners.ContainsKey(h.ToInt64()) && !Destroyed.Contains(h.ToInt64()); }
+  public static System.Collections.Generic.HashSet<long> Iconic = new System.Collections.Generic.HashSet<long>();
+  public static System.Collections.Generic.HashSet<long> Tray = new System.Collections.Generic.HashSet<long>();
+  public static int Minimizes; public static bool MinimizeWorks = true, FocusWorks = true, MinimizeToTray = false;
+  public static bool IsIconic(IntPtr h) { return Iconic.Contains(h.ToInt64()); }
+  public static bool IsPutAway(IntPtr h) { return Iconic.Contains(h.ToInt64()) || Tray.Contains(h.ToInt64()); }
+  public static void Minimize(IntPtr h) { Minimizes++; if (MinimizeWorks) { (MinimizeToTray ? Tray : Iconic).Add(h.ToInt64()); } }
+  public static bool TrySetForegroundWindow(IntPtr h) { if (FocusWorks) { Foreground = h; } return FocusWorks; }
+  public static int WindowProcessId(IntPtr h) { int p; return Owners.TryGetValue(h.ToInt64(), out p) && !Destroyed.Contains(h.ToInt64()) ? p : 0; }
 }
 '@
 
@@ -56,7 +67,7 @@ if ($parseErrors.Count) { throw ($parseErrors | Out-String) }
 $definitions = $ast.FindAll({param($node)
     $node -is [System.Management.Automation.Language.FunctionDefinitionAst]
 }, $true)
-foreach ($name in @('CssMarker', 'WaitConsoleEither', 'LogRetry', 'GetAppProcessIds', 'Windows', 'FindDevTools', 'ShowDeveloperTools', 'GetOverlayButtons', 'SendConsoleCommand', 'WaitConsoleText', 'OpenAndRefresh', 'EnsureView', 'DashboardDone', 'OverlayDone', 'MarkSteady', 'EnsureOverlay', 'DesktopRoute', 'EnsureDesktop', 'Tick', 'WaitForNextTick')) {
+foreach ($name in @('CssMarker', 'WaitConsoleAny', 'LogRetry', 'GetAppProcessIds', 'Windows', 'FindDevTools', 'ShowDeveloperTools', 'GetOverlayButtons', 'SendConsoleCommand', 'OpenAndRefresh', 'EnsureView', 'DashboardDone', 'OverlayDone', 'MarkSteady', 'EnsureOverlay', 'DesktopRoute', 'EnsureDesktop', 'RememberWindows', 'RestoreAfterAttach', 'TickCore', 'Tick', 'WaitForNextTick')) {
     $definition = $definitions | Where-Object Name -eq $name
     $body = $definition.Extent.Text.Replace('System.Windows.Automation.', 'THGLTest.Automation.').Replace('System.Windows.Forms.', 'THGLTest.Forms.')
     . ([scriptblock]::Create($body))
@@ -80,7 +91,7 @@ function ResetFixture {
     $script:mainRestores = 0
     $script:closeCount = 0; $script:reloadCounts = @{}
     $script:documentTokens = @{}; $script:outputs = @{}
-    $script:cssLoaded = $true; $script:reloadCompletes = $true; $script:documentComplete = $true
+    $script:cssLoaded = $true; $script:reloadCompletes = $true; $script:documentComplete = $true; $script:reloadLost = $false
     $script:echoOnly = $false; $script:closeWorks = $true
     $script:failReloadFocus = $false
     $script:overlayButtons = @('aion2 (overlay)'); $script:controlsVisible = $true
@@ -90,6 +101,10 @@ function ResetFixture {
     $script:desktopUrls = @{}; $script:documentUrls = @{}; $script:documentUrlReads = 0
     $script:desktopButtons = @()
     $script:styledMarkers = @{}
+    $script:attachContext = $null; $script:mainMinimizes = 0
+    [ThglForeground]::Owners.Clear(); [ThglForeground]::Destroyed.Clear(); [ThglForeground]::Foreground = [IntPtr]::Zero
+    [ThglForeground]::Iconic.Clear(); [ThglForeground]::Minimizes = 0; [ThglForeground]::MinimizeWorks = $true; [ThglForeground]::FocusWorks = $true
+    [ThglForeground]::Tray.Clear(); [ThglForeground]::MinimizeToTray = $false
     $script:fixedFingerprint = $false; $script:appWindowVisible = $true
     $script:getProcessCalls = 0; $script:processTableCalls = 0; $script:rootScans = 0
     $script:app = [pscustomobject]@{
@@ -114,25 +129,33 @@ function ResetFixture {
 }
 function NewWindow([string]$path, [int]$processId=222, [string]$title='', [string]$className='') {
     if (-not $title) { $title = 'DevTools - app.th.gl/' + $path }
-    $window = [pscustomobject]@{Path=$path; Closed=$false; Snapshot=[pscustomobject]@{
+    $window = [pscustomobject]@{Path=$path; Closed=$false; VisualState=[THGLTest.Automation.WindowVisualState]::Normal; Snapshot=[pscustomobject]@{
         Name=$title; ProcessId=$processId; NativeWindowHandle=($script:nextHandle++); ClassName=$className
     }}
+    [ThglForeground]::Owners[[long]$window.Snapshot.NativeWindowHandle] = $processId
     $window | Add-Member ScriptProperty Current {
         if ($this.Closed) { throw 'Stale Current access after Close' }
         return $this.Snapshot
     }
     $window | Add-Member ScriptMethod GetCurrentPattern {
         param($pattern)
-        $result = [pscustomobject]@{Path=$this.Path; Window=$this}
+        $result = [pscustomobject]@{Path=$this.Path; Window=$this; Current=[pscustomobject]@{WindowVisualState=$this.VisualState}}
         $result | Add-Member ScriptMethod SetWindowVisualState {
             param($state)
-            if ($this.Path -eq 'main') { $script:mainRestores++ }
+            if ($this.Path -eq 'main') {
+                if ($state -eq [THGLTest.Automation.WindowVisualState]::Minimized) { $script:mainMinimizes++ } else {
+                    $script:mainRestores++
+                    [void][ThglForeground]::Iconic.Remove([long]$this.Window.Snapshot.NativeWindowHandle)
+                }
+            }
+            $this.Window.VisualState = $state
         }
         $result | Add-Member ScriptMethod Close {
             $script:closeCount++
             if ($script:closeWorks) {
                 $script:windows.Remove($this.Window) | Out-Null
                 $this.Window.Closed = $true
+                [void][ThglForeground]::Destroyed.Add([long]$this.Window.Snapshot.NativeWindowHandle)
             }
         }
         return $result
@@ -247,19 +270,25 @@ function InvokeFixtureCommand {
         $answer = if ($styledNow) { $Matches[3] } else { $Matches[4] }
         $script:outputs[$path] = @($(if ($script:echoOnly) { "'" + $answer + "'" } else { $answer }))
     } elseif ($command -eq 'location.reload()') {
+        # A lost Enter or a blocked navigation leaves the old document in place.
+        if ($script:reloadLost) { return }
         $script:reloadCounts[$path] = 1 + $script:reloadCounts[$path]
         if ($script:reloadCompletes) { $script:documentTokens.Remove($path); $script:outputs.Remove($path) }
     } elseif ($command -match "console\.info\('(THGL_CSS_[a-f0-9]+)'\)") {
         $token = $Matches[1]
         # Inert browser simulation: production command must contain every proof guard.
         if ($command -notmatch "document\.readyState==='complete'" -or
-            $command -notmatch "window\.__thglCleanLayoutDocument!==('[a-f0-9]+')" -or
+            $command -notmatch "const old=window\.__thglCleanLayoutDocument==='[a-f0-9]+'" -or
+            $command -notmatch "document\.readyState==='complete'&&!old" -or
             $command -notmatch ("getPropertyValue\('--thgl-clean-layout'\)\.trim\(\)==='" + $script:cssFileMarker + "'")) { throw 'Missing current-CSS/new-document proof guard' }
         $newDocument = $script:documentComplete -and -not $script:documentTokens.ContainsKey($path)
         if ($script:cssLoaded -and $newDocument) {
             $script:outputs[$path] = @($(if ($script:echoOnly) { "'" + $token + "'" } else { $token }))
         } elseif ($newDocument -and $command -match "if\(ready\)console\.info\('(THGL_NOCSS_[a-f0-9]+)'\)") {
             # Probe timed out on a complete new document: the marker is genuinely absent.
+            $script:outputs[$path] = @($(if ($script:echoOnly) { "'" + $Matches[1] + "'" } else { $Matches[1] }))
+        } elseif ($script:documentTokens.ContainsKey($path) -and $command -match "else if\(old\)console\.info\('(THGL_OLD_[a-f0-9]+)'\)") {
+            # Probe timed out while the armed (old) document is still loaded: the reload never happened.
             $script:outputs[$path] = @($(if ($script:echoOnly) { "'" + $Matches[1] + "'" } else { $Matches[1] }))
         }
     } else { throw "Unexpected fixture Console command: $command" }
@@ -818,6 +847,143 @@ $windows.Add((NewWindow 'overlay' 222 'THGL Overlay'))
 Tick
 Assert ($refreshStates['apps/wuthering-waves'].Ready -and -not $reloadCounts['apps/wuthering-waves']) 'Styled desktop view was reloaded'
 Assert ($refreshStates['apps/wuthering-waves/overlay'].Ready -and $reloadCounts['apps/wuthering-waves/overlay'] -eq 1) 'Unstyled overlay was not reloaded'
+
+# 15. After attaching, the dashboard is hidden unless the user was working in TH.GL, and the game gets focus back.
+function NewGame {
+    $game = [IntPtr]9000
+    [ThglForeground]::Owners[9000] = 555
+    [ThglForeground]::Foreground = $game
+    return $game
+}
+function MainHidden { return [ThglForeground]::IsIconic([IntPtr]$main.Snapshot.NativeWindowHandle) }
+# Minimized dashboard + game in front.
+ResetFixture
+$ready['dashboard'] = $true
+[void][ThglForeground]::Iconic.Add([long]$main.Snapshot.NativeWindowHandle)
+$game = NewGame
+Tick
+Assert ($refreshStates['dashboard'].Ready -and $mainRestores -gt 0) 'Fixture did not attach through the dashboard'
+Assert ((MainHidden) -and [ThglForeground]::Foreground -eq $game) 'Dashboard not hidden or game focus not returned'
+Assert (@($messages | Where-Object { $_ -eq 'After attach: dashboard hidden; focus returned' }).Count -eq 1) 'Restore outcome not logged'
+Assert ($null -eq $attachContext) 'Attach context leaked past the tick'
+# Visible dashboard behind the game (or restored by TH.GL itself): also hidden, focus returned.
+ResetFixture
+$ready['dashboard'] = $true
+$game = NewGame
+Tick
+Assert ((MainHidden) -and [ThglForeground]::Foreground -eq $game) 'Visible background dashboard was not hidden'
+# The user switched to another app during the attach: their app keeps focus; TH.GL is still hidden.
+ResetFixture
+$ready['dashboard'] = $true
+$game = NewGame
+$script:switchAway = $true
+[THGLTest.Forms.SendKeys]::OnSend = { InvokeFixtureCommand; if ($script:switchAway) { [ThglForeground]::Owners[9100] = 556; [ThglForeground]::Foreground = [IntPtr]9100 } }
+Tick
+[THGLTest.Forms.SendKeys]::OnSend = { InvokeFixtureCommand }
+$script:switchAway = $false
+Assert ([ThglForeground]::Foreground -eq [IntPtr]9100 -and (MainHidden)) 'Focus taken from the user app, or dashboard left visible'
+Assert (@($messages | Where-Object { $_ -eq 'After attach: dashboard hidden; focus kept on another app' }).Count -eq 1) 'Kept focus not logged'
+# A previous window that no longer exists is not targeted.
+ResetFixture
+$ready['dashboard'] = $true
+$game = NewGame
+[void][ThglForeground]::Destroyed.Add(9000)
+Tick
+Assert ([ThglForeground]::Foreground -ne $game) 'Destroyed window was targeted'
+# The dashboard in front (raised by TH.GL itself, or used to switch modes) is still put back after attaching.
+ResetFixture
+$ready['dashboard'] = $true
+[ThglForeground]::Foreground = [IntPtr]$main.Snapshot.NativeWindowHandle
+Tick
+Assert ((MainHidden) -and [ThglForeground]::Minimizes -eq 1) 'Dashboard in front was left visible'
+Assert (@($messages | Where-Object { $_ -eq 'After attach: dashboard hidden' }).Count -eq 1) 'Hidden front dashboard not logged'
+# Another TH.GL window in front (the in-game overlay, the desktop map) is not "working in the dashboard": hide it.
+foreach ($caption in @('THGL Overlay', 'Overworld - Wuthering Waves Interactive Map - The Hidden Gaming Lair')) {
+    ResetFixture
+    $ready['dashboard'] = $true
+    $view = NewWindow 'other-view' 222 $caption
+    [ThglForeground]::Foreground = [IntPtr]$view.Snapshot.NativeWindowHandle
+    $script:appProcessIds = GetAppProcessIds $app
+    Tick
+    Assert ((MainHidden) -and [ThglForeground]::Foreground -eq [IntPtr]$view.Snapshot.NativeWindowHandle) "Dashboard left visible with '$caption' in front"
+}
+# TH.GL closed or restarted during the attach: its old dashboard is not minimized, but the game gets focus back.
+ResetFixture
+$ready['dashboard'] = $true
+$game = NewGame
+[void][ThglForeground]::Destroyed.Add([long]$main.Snapshot.NativeWindowHandle)
+Tick
+Assert ([ThglForeground]::Minimizes -eq 0 -and [ThglForeground]::Foreground -eq $game) 'Closed dashboard was minimized or focus not returned'
+Assert (@($messages | Where-Object { $_ -eq 'After attach: focus returned' }).Count -eq 1) 'Closed dashboard outcome not logged as focus only'
+# TH.GL set to minimize to the tray: a dashboard that disappears counts as hidden.
+ResetFixture
+$ready['dashboard'] = $true
+$game = NewGame
+[ThglForeground]::MinimizeToTray = $true
+Tick
+Assert (@($messages | Where-Object { $_ -eq 'After attach: dashboard hidden; focus returned' }).Count -eq 1) 'Dashboard hidden to the tray was reported as a failure'
+# DevTools left open by an earlier attempt: the dashboard is never restored, so it is not minimized again.
+ResetFixture
+$ready['dashboard'] = $true
+[void][ThglForeground]::Iconic.Add([long]$main.Snapshot.NativeWindowHandle)
+$windows.Add((NewWindow 'dashboard'))
+$game = NewGame
+Tick
+Assert ($closeCount -eq 1 -and $mainRestores -eq 0) 'Fixture did not reuse the leftover DevTools'
+Assert ([ThglForeground]::Minimizes -eq 0 -and (MainHidden) -and [ThglForeground]::Foreground -eq $game) 'Put-away dashboard was minimized again'
+# A failed minimize or focus change is logged, not hidden.
+ResetFixture
+$ready['dashboard'] = $true
+$game = NewGame
+[ThglForeground]::MinimizeWorks = $false
+[ThglForeground]::FocusWorks = $false
+Tick
+Assert (@($messages | Where-Object { $_ -eq 'After attach: dashboard could not be hidden; focus could not be returned' }).Count -eq 1) 'Restore failures were not reported'
+# Nothing attached in a tick: windows are not touched at all.
+ResetFixture
+$ready['dashboard'] = $true
+Tick
+$game = NewGame
+[ThglForeground]::Iconic.Clear()
+$minimizes = [ThglForeground]::Minimizes
+$messageCount = $messages.Count
+Tick
+Assert ([ThglForeground]::Minimizes -eq $minimizes -and [ThglForeground]::Foreground -eq $game -and $messages.Count -eq $messageCount) 'An idle tick touched windows or logged'
+# Overlay discovery that only navigated Settings (no attach) also hides the dashboard again.
+ResetFixture
+$ready['dashboard'] = $true
+$controlsVisible = $false
+$navigationWorks = $false
+$windows.Add((NewWindow 'overlay' 222 'THGL Overlay'))
+Tick
+$game = NewGame
+$overlayState.NextAttempt = [DateTime]::MinValue
+Tick
+Assert ($navigationCount -gt 1 -and (MainHidden) -and [ThglForeground]::Foreground -eq $game) 'Settings navigation left the dashboard visible or kept focus'
+
+# 16. A reload that never happened (lost Enter, blocked navigation) is detected and sent again.
+ResetFixture
+$ready['dashboard'] = $true
+$reloadLost = $true
+Tick
+Assert (-not $refreshStates['dashboard'].Ready -and -not $refreshStates['dashboard'].ReloadRequested) 'Lost reload left the watchdog waiting for a new document forever'
+Assert (@($messages | Where-Object { $_ -like 'Retrying: dashboard: Page did not reload*' }).Count -eq 1) 'Lost reload was not logged'
+Assert ($closeCount -eq 0) 'Lost reload closed DevTools'
+$reloadLost = $false
+$refreshStates['dashboard'].NextAttempt = [DateTime]::MinValue
+Tick
+Assert ($refreshStates['dashboard'].Ready -and $reloadCounts['dashboard'] -eq 1 -and $closeCount -eq 1) 'Lost reload was not sent again'
+# A slow new page (reload happened, not complete yet) is not mistaken for the old one.
+ResetFixture
+$ready['dashboard'] = $true
+$documentComplete = $false
+Tick
+Assert ($refreshStates['dashboard'].ReloadRequested -and $reloadCounts['dashboard'] -eq 1) 'Slow page reset the reload state'
+Assert (@($messages | Where-Object { $_ -like '*Page did not reload*' }).Count -eq 0) 'Slow page reported as not reloaded'
+$documentComplete = $true
+$refreshStates['dashboard'].NextAttempt = [DateTime]::MinValue
+Tick
+Assert ($refreshStates['dashboard'].Ready -and $reloadCounts['dashboard'] -eq 1) 'Slow page was reloaded twice or never confirmed'
 
 # 7. Distinct errors cannot grow the retry log dictionary without bound.
 ResetFixture
